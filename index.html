@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Beat Booth</title>
 <meta name="claude:search" content="A recording booth for music ideas. Make a demo song from a YouTube beat or an MP3, record takes over it with beat and mic volume, and keep every song on a wall of album-style covers with its beat title, channel, link and lyrics.">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#110f14">
+<link rel="icon" href="icons/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;500;600&display=swap">
 <style>
@@ -35,10 +39,14 @@ header h1 b{color:var(--acc)}
 .store{margin-left:auto;display:flex;gap:10px;align-items:center;flex-wrap:wrap;color:var(--mute);font-size:13px}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--warn);margin-right:6px}
 .dot.on{background:var(--ok)}
+.net{background:var(--warn);color:#110f14;font-weight:600;padding:3px 10px;border-radius:99px}
+#installBtn{min-height:34px;padding:4px 14px}
 </style>
 <header>
   <h1><a href="#songs">Beat <b>Booth</b></a></h1>
   <div class="store">
+    <span id="netInfo" class="net" hidden></span>
+    <button id="installBtn" class="primary" hidden>Install app</button>
     <span id="storeInfo"></span>
     <span id="folderInfo"><span class="dot"></span>No backup folder yet</span>
     <button id="folderBtn">Choose backup folder</button>
@@ -654,7 +662,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 </script>
 <script>
 {
-/* ===== Beat Booth v2.4 — songs + albums + mic picker + YouTube beat recorded into takes =====
+/* ===== Beat Booth v2.5 (works offline, installable) — songs + albums + mic picker + YouTube beat recorded into takes =====
    Built by Claude (regular Claude chat, LONDON GEE MUSIC project), 2026-12-21.
    Rooms in the storage (IndexedDB "beat-booth" v3): albums, songs, beats, takes, meta.
    An ALBUM holds songs. A SONG has one beat (YouTube or MP3) + lyrics + an optional album. TAKES live inside a song.
@@ -919,6 +927,7 @@ async function lookupYt(id) {
 function onUrl() {
   const id = parseYt($('nsUrl').value);
   if (!id) { if (pick?.kind === 'yt') { pick = null; showPreview(); } return; }
+  if (!navigator.onLine) toast("You're offline. You can still make the song now, but the YouTube beat plays once you're back online. Offline, use an MP3.", 6000);
   if (pick?.kind === 'yt' && pick.ytId === id) return;
   const known = S.beats.find(b => b.kind === 'yt' && b.ytId === id);
   pick = {kind: 'yt', ytId: id, url: $('nsUrl').value.trim(), title: known?.title || '', channel: known?.channel || ''};
@@ -1115,7 +1124,7 @@ function metaFromYt(tries = 0) {
 }
 function ytError(code) {
   let msg = "YouTube won't play this video here. Some uploaders block their videos from playing in other apps. If you have the MP3, use Change beat and open it.";
-  if (code === 'net') msg = "Couldn't reach YouTube. Check the internet, then open the song again.";
+  if (code === 'net') msg = navigator.onLine ? "Couldn't reach YouTube. Check the internet, then open the song again." : "You're offline, so this YouTube beat can't play right now. Takes marked “beat + voice” still play in full below. To record offline, use Change beat and open the beat as an MP3.";
   if (code === 100) msg = "This beat isn't on YouTube anymore (removed, made private, or the channel closed). The beat name, channel, cover and your takes are all still saved here, and takes that show “beat + voice” still play in full. To record new takes on this song, use Change beat and open the beat as an MP3.";
   $('ytErrMsg').textContent = msg + (typeof code === 'number' ? ` (YouTube error ${code})` : '');
   $('ytErr').hidden = false;
@@ -1698,6 +1707,24 @@ async function boot() {
 }
 boot();
 
+/* ---------- offline + install (v2.5) ---------- */
+// The offline helper (sw.js) keeps a copy of the app on this computer, so it opens without internet.
+if ('serviceWorker' in navigator && isSecureContext && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js', {scope: './'}).catch(e => console.warn('offline helper not registered', e));
+}
+function netStatus() {
+  const off = !navigator.onLine, el = $('netInfo');
+  el.hidden = !off; el.textContent = 'Offline · MP3 beats work, YouTube needs internet';
+}
+addEventListener('online', () => { netStatus(); toast('Back online. YouTube beats work again.'); });
+addEventListener('offline', () => { netStatus(); toast('You are offline. Songs, takes, lyrics and MP3 beats all still work.', 5000); });
+netStatus();
+let installEvt = null;
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('installBtn').hidden = false; });
+addEventListener('appinstalled', () => { installEvt = null; $('installBtn').hidden = true; toast('Beat Booth is installed. Open it from your Dock or Launchpad, even offline.', 6000); });
+$('installBtn').onclick = async () => { if (!installEvt) return; installEvt.prompt(); const r = await installEvt.userChoice; if (r.outcome === 'accepted') $('installBtn').hidden = true; installEvt = null; };
+if (matchMedia('(display-mode: standalone)').matches) $('installBtn').hidden = true;
+
 /* ---------- PLUG PORT ----------
    Other apps (or the future cloud backup) hook in here without touching the code above.
    - BeatBooth.listAlbums() -> albums; songs carry albumId
@@ -1708,7 +1735,7 @@ boot();
 const publicSong = s => { const b = beatOf(s); return {id: s.id, schema: 3, name: s.name, albumId: s.albumId || null, album: albumOf(s)?.name || null, createdAt: s.createdAt, updatedAt: s.updatedAt, lyrics: s.lyrics || '', beat: b ? {id: b.id, kind: b.kind, title: beatLabel(b), channel: b.channel || '', channelUrl: b.channelUrl || null, coverSaved: !!b.thumbBlob, youtubeUrl: b.kind === 'yt' ? 'https://www.youtube.com/watch?v=' + b.ytId : null, thumbnail: b.kind === 'yt' ? ytThumb(b.ytId) : null} : null, takeIds: takesOf(s).map(t => t.id)}; };
 const publicTake = t => ({id: t.id, schema: 2, songId: t.songId, title: t.title, beatId: t.beatId, beatName: t.beatName, beatKind: t.beatKind, ytId: t.ytId, createdAt: t.createdAt, durationSec: Math.round(t.dur * 10) / 10, hasBeatTrack: hasBeatTrack(t), beatFromSec: t.beatFrom, timingMs: t.compMs, beatVol: t.beatVol, voiceVol: t.voiceVol, lyrics: t.lyrics, backedUp: !!t.backedUp});
 window.BeatBooth = Object.freeze({
-  version: '2.4',
+  version: '2.5',
   on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
   listAlbums: () => S.albums.map(a => ({id: a.id, name: a.name, createdAt: a.createdAt, songIds: S.songs.filter(s => s.albumId === a.id).map(s => s.id)})),
   listSongs: () => S.songs.map(publicSong),
