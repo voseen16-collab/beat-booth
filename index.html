@@ -884,7 +884,7 @@ async function lookupYt(id) {
   try {
     const r = await fetch('https://noembed.com/embed?url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id), {signal: nsAbort.signal});
     const j = await r.json();
-    if (pick && pick.kind === 'yt' && pick.ytId === id && j && j.title) { pick.title = j.title; pick.channel = j.author_name || ''; showPreview(); }
+    if (pick && pick.kind === 'yt' && pick.ytId === id && j && j.title) { pick.title = j.title; pick.channel = j.author_name || pick.channel || ''; showPreview(); }
   } catch {} finally { clearTimeout(t); }
 }
 function onUrl() {
@@ -893,7 +893,7 @@ function onUrl() {
   if (pick?.kind === 'yt' && pick.ytId === id) return;
   const known = S.beats.find(b => b.kind === 'yt' && b.ytId === id);
   pick = {kind: 'yt', ytId: id, url: $('nsUrl').value.trim(), title: known?.title || '', channel: known?.channel || ''};
-  showPreview(); if (!pick.title) lookupYt(id);
+  showPreview(); if (!pick.title || !pick.channel) lookupYt(id);
 }
 $('nsUrl').addEventListener('input', onUrl);
 $('nsUrl').addEventListener('paste', () => setTimeout(onUrl, 20));
@@ -925,7 +925,7 @@ async function beatFromPick(p) {
   if (p.kind === 'yt') {
     let b = S.beats.find(x => x.kind === 'yt' && x.ytId === p.ytId);
     if (!b) { b = {id: uid(), kind: 'yt', ytId: p.ytId, url: p.url || 'https://www.youtube.com/watch?v=' + p.ytId, title: p.title || '', channel: p.channel || '', thumbUrl: ytThumb(p.ytId), createdAt: Date.now()}; await put('beats', b); S.beats.unshift(b); }
-    else if (p.title && !b.title) { b.title = p.title; b.channel = p.channel; await put('beats', b); }
+    else if ((p.title && !b.title) || (p.channel && !b.channel)) { b.title = b.title || p.title; b.channel = b.channel || p.channel; await put('beats', b); }
     return b;
   }
   const f = p.file, name = p.title;
