@@ -177,6 +177,9 @@ header h1 b{color:var(--acc)}
 .meter{height:8px;background:var(--bg);border-radius:4px;overflow:hidden}
 .meter i{display:block;height:100%;width:0;background:var(--ok);transition:width .06s}
 .meter i.hot{background:var(--acc)}
+#micSel{min-height:36px;padding:5px 10px;width:100%;text-overflow:ellipsis}
+#micRefresh{min-height:36px;padding:0;width:36px}
+#micSel:disabled{opacity:.6;cursor:not-allowed}
 .opts{display:flex;gap:16px;flex-wrap:wrap;color:var(--mute);font-size:13px;align-items:center}
 .opts label{display:flex;gap:6px;align-items:center;cursor:pointer}
 .recwrap{display:grid;justify-items:center;gap:8px}
@@ -232,6 +235,7 @@ header h1 b{color:var(--acc)}
       </div>
       <div class="card desk">
         <div class="sliders">
+          <div class="sl"><span>Mic in</span><select id="micSel" aria-label="Which microphone to record with"><option value="">Mac's default mic</option></select><button id="micRefresh" class="ghost" title="Look for mics again" aria-label="Look for mics again">↻</button></div>
           <label class="sl"><span>Beat</span><input type="range" id="beatVol" min="0" max="100" value="80"><span id="beatVolOut">80%</span></label>
           <label class="sl"><span>Mic</span><input type="range" id="micVol" min="0" max="250" value="100"><span id="micVolOut">100%</span></label>
           <div class="sl"><span>Level</span><div class="meter"><i id="meter"></i></div><span></span></div>
@@ -646,7 +650,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 </script>
 <script>
 {
-/* ===== Beat Booth v2.1 — songs library + albums =====
+/* ===== Beat Booth v2.2 — songs library + albums + mic picker =====
    Built by Claude (regular Claude chat, LONDON GEE MUSIC project), 2026-12-21.
    Rooms in the storage (IndexedDB "beat-booth" v3): albums, songs, beats, takes, meta.
    An ALBUM holds songs. A SONG has one beat (YouTube or MP3) + lyrics + an optional album. TAKES live inside a song.
@@ -1144,22 +1148,56 @@ function loop() {
 async function ensureMic() {
   if (S.micStream && S.micStream.active) return true;
   if (!navigator.mediaDevices?.getUserMedia) { toast('This browser cannot use the microphone. Open Beat Booth in Google Chrome.'); return false; }
-  const clean = $('clean').checked;
-  try { S.micStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: clean, noiseSuppression: clean, autoGainControl: false, channelCount: 1}}); }
-  catch { toast('Chrome is blocking the mic. Click the mic icon in the address bar, choose Allow, then try again.', 6000); return false; }
+  const clean = $('clean').checked, id = ls.get('micId', '');
+  const base = {echoCancellation: clean, noiseSuppression: clean, autoGainControl: false, channelCount: 1};
+  const blocked = () => toast('Chrome is blocking the mic. Click the mic icon in the address bar, choose Allow, then try again.', 6000);
+  try { S.micStream = await navigator.mediaDevices.getUserMedia({audio: id ? {...base, deviceId: {exact: id}} : base}); }
+  catch (e) {
+    if (id && (e.name === 'OverconstrainedError' || e.name === 'NotFoundError' || e.name === 'NotReadableError')) {
+      S.micFellBack = true; toast("The mic you picked isn't plugged in right now, so the Mac's default mic is on.", 5000); ls.set('micId', '');
+      try { S.micStream = await navigator.mediaDevices.getUserMedia({audio: base}); } catch { blocked(); return false; }
+    } else { blocked(); return false; }
+  }
   const c = ensureCtx(); await c.resume();
-  const src = c.createMediaStreamSource(S.micStream);
-  S.micGain = c.createGain(); S.micGain.gain.value = +$('micVol').value / 100;
-  S.analyser = c.createAnalyser(); S.analyser.fftSize = 1024;
-  S.recDest = c.createMediaStreamDestination(); S.recDest.channelCount = 1;
-  S.monitor = c.createGain(); S.monitor.gain.value = $('hear').checked ? 1 : 0;
-  src.connect(S.micGain); S.micGain.connect(S.analyser); S.micGain.connect(S.recDest); S.micGain.connect(S.monitor); S.monitor.connect(c.destination);
-  meterLoop(); return true;
+  if (!S.micGain) {
+    // The mic line is built once: [mic] -> Mic volume -> level meter / recorder / headphones (if "hear myself")
+    S.micGain = c.createGain(); S.micGain.gain.value = +$('micVol').value / 100;
+    S.analyser = c.createAnalyser(); S.analyser.fftSize = 1024;
+    S.recDest = c.createMediaStreamDestination(); S.recDest.channelCount = 1;
+    S.monitor = c.createGain(); S.monitor.gain.value = $('hear').checked ? 1 : 0;
+    S.micGain.connect(S.analyser); S.micGain.connect(S.recDest); S.micGain.connect(S.monitor); S.monitor.connect(c.destination);
+  }
+  if (S.micSrc) try { S.micSrc.disconnect(); } catch {}
+  S.micSrc = c.createMediaStreamSource(S.micStream); S.micSrc.connect(S.micGain);
+  const track = S.micStream.getAudioTracks()[0];
+  if (track) track.addEventListener('ended', () => { if (!S.recording) toast('Your mic was unplugged. Pick another one under Mic in.', 5000); listMics(); });
+  if (!S.meterOn) { S.meterOn = true; meterLoop(); }
+  await listMics();
+  return true;
+}
+async function switchMic() {
+  if (S.recording || S.waitYt) return;
+  if (S.micStream) { S.micStream.getTracks().forEach(t => t.stop()); S.micStream = null; }
+  S.micFellBack = false;
+  if (await ensureMic() && !S.micFellBack) { const l = S.micStream.getAudioTracks()[0]?.label; toast(l ? `Recording with: ${l}` : 'Mic switched.'); }
+}
+async function listMics() {
+  const sel = $('micSel'); if (!navigator.mediaDevices?.enumerateDevices) return;
+  try {
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+    const def = devs.find(d => d.deviceId === 'default');
+    const real = devs.filter(d => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
+    const named = real.some(d => d.label);
+    const saved = ls.get('micId', '');
+    sel.innerHTML = `<option value="">Mac's default${def?.label ? ': ' + esc(def.label.replace(/^Default\s*-\s*/i, '')) : ' mic'}</option>`
+      + (named ? real.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || 'Microphone ' + (i + 1))}</option>`).join('') : '<option value="" disabled>Click Test mic to see all your mics</option>');
+    sel.value = real.some(d => d.deviceId === saved) ? saved : '';
+  } catch {}
 }
 function meterLoop() {
   const a = S.analyser, data = new Float32Array(a.fftSize), bar = $('meter');
   const f = () => {
-    if (!S.micStream?.active) { bar.style.width = '0'; return; }
+    if (!S.micStream?.active) { bar.style.width = '0'; S.meterOn = false; return; }
     a.getFloatTimeDomainData(data); let peak = 0, sum = 0;
     for (const v of data) { const x = Math.abs(v); sum += v * v; if (x > peak) peak = x; }
     bar.style.width = Math.min(100, Math.sqrt(sum / data.length) * 260) + '%'; bar.classList.toggle('hot', peak > 0.97);
@@ -1189,7 +1227,7 @@ async function startRec() {
   };
   S.rec.start(1000);
 }
-function markRecording(on) { S.recording = on; $('recBtn').classList.toggle('on', on); $('recBtn').setAttribute('aria-label', on ? 'Stop recording' : 'Record'); if (on) loop(); }
+function markRecording(on) { S.recording = on; $('micSel').disabled = on; $('recBtn').classList.toggle('on', on); $('recBtn').setAttribute('aria-label', on ? 'Stop recording' : 'Record'); if (on) loop(); }
 function stopRec() {
   if (!S.rec || S.rec.state === 'inactive') return;
   S.rec.stop();
@@ -1500,8 +1538,11 @@ new ResizeObserver(() => drawWave()).observe($('wave'));
 $('beatVol').oninput = e => { const v = +e.target.value; $('beatVolOut').textContent = v + '%'; if (S.beatGain) S.beatGain.gain.value = v / 100; if (S.ytReady && !S.playingTake) S.yt.setVolume(v); ls.set('beatVol', v); };
 $('micVol').oninput = e => { const v = +e.target.value; $('micVolOut').textContent = v + '%'; if (S.micGain) S.micGain.gain.value = v / 100; ls.set('micVol', v); };
 $('hear').onchange = e => { if (S.monitor) S.monitor.gain.value = e.target.checked ? 1 : 0; ls.set('hear', e.target.checked); if (e.target.checked) toast('Only with headphones on, or you will get feedback.'); };
-$('clean').onchange = e => { ls.set('clean', e.target.checked); if (S.micStream) { S.micStream.getTracks().forEach(t => t.stop()); S.micStream = null; ensureMic(); } };
-$('micTest').onclick = async () => { if (await ensureMic()) toast('Mic is on. Rap a line and watch the bar. Green is good. If it flashes pink, turn the mic down.', 5000); };
+$('clean').onchange = e => { ls.set('clean', e.target.checked); if (S.micStream) switchMic(); };
+$('micSel').onchange = e => { ls.set('micId', e.target.value); switchMic(); };
+$('micRefresh').onclick = async () => { await listMics(); toast('Looked for mics again. Plug in your headset first if it is missing.'); };
+navigator.mediaDevices?.addEventListener?.('devicechange', () => listMics());
+$('micTest').onclick = async () => { S.micFellBack = false; if (await ensureMic() && !S.micFellBack) toast(`Mic is on (${S.micStream.getAudioTracks()[0]?.label || 'default mic'}). Rap a line and watch the bar. Green is good. If it flashes pink, turn the mic down.`, 5000); };
 $('recBtn').onclick = () => (S.recording || S.waitYt) ? stopRec() : startRec();
 addEventListener('keydown', e => {
   if ($('dlg').open) return;
@@ -1538,7 +1579,7 @@ async function boot() {
     S.albums = await all('albums');
     await migrateV1();
   } catch (e) { console.error(e); toast('Could not open your saved songs. Chrome may be blocking storage for this site.'); }
-  await restoreFolder(); storeInfo();
+  await restoreFolder(); storeInfo(); listMics();
   try { navigator.storage?.persist?.(); } catch {}
   route();
 }
@@ -1554,7 +1595,7 @@ boot();
 const publicSong = s => { const b = beatOf(s); return {id: s.id, schema: 3, name: s.name, albumId: s.albumId || null, album: albumOf(s)?.name || null, createdAt: s.createdAt, updatedAt: s.updatedAt, lyrics: s.lyrics || '', beat: b ? {id: b.id, kind: b.kind, title: beatLabel(b), channel: b.channel || '', youtubeUrl: b.kind === 'yt' ? 'https://www.youtube.com/watch?v=' + b.ytId : null, thumbnail: b.kind === 'yt' ? ytThumb(b.ytId) : null} : null, takeIds: takesOf(s).map(t => t.id)}; };
 const publicTake = t => ({id: t.id, schema: 2, songId: t.songId, title: t.title, beatId: t.beatId, beatName: t.beatName, beatKind: t.beatKind, ytId: t.ytId, createdAt: t.createdAt, durationSec: Math.round(t.dur * 10) / 10, beatFromSec: t.beatFrom, timingMs: t.compMs, beatVol: t.beatVol, voiceVol: t.voiceVol, lyrics: t.lyrics, backedUp: !!t.backedUp});
 window.BeatBooth = Object.freeze({
-  version: '2.1',
+  version: '2.2',
   on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
   listAlbums: () => S.albums.map(a => ({id: a.id, name: a.name, createdAt: a.createdAt, songIds: S.songs.filter(s => s.albumId === a.id).map(s => s.id)})),
   listSongs: () => S.songs.map(publicSong),

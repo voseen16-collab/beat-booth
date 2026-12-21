@@ -8,3 +8,4 @@ https://voseen16-collab.github.io/beat-booth/versions/<file name>
 | 2026-12-21 | index.html (v1.0.1) | versions/beat-booth-v1.0.1.html | Replaced by v2.1: songs library with album covers, takes inside songs, albums, YouTube title/channel/link/thumbnail saved, beat search that warns when you already recorded on a beat | Regular Claude chat, LONDON GEE MUSIC project |
 
 Note: the old version shares the same storage on this site. Opening it after v2.1 has run won't harm your songs, but only v2.1 understands albums and songs, so stick to the main link.
+| 2026-12-21 | index.html (v2.1.1) | versions/beat-booth-v2.1.1.html | Copy kept before v2.2 added the "Mic in" picker (choose MacBook mic, earphones or Razer headset) | Regular Claude chat, LONDON GEE MUSIC project |
