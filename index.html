@@ -279,6 +279,9 @@ header h1 b{color:var(--acc)}
 .tmix{display:grid;gap:4px;font-size:12px;color:var(--mute)}
 .tmix label{display:grid;grid-template-columns:3.6em minmax(0,1fr) 4.2em;gap:8px;align-items:center}
 .tmix output{text-align:right;font-variant-numeric:tabular-nums}
+.tmix label.tim{grid-template-columns:3.6em minmax(0,1fr) 4.2em 30px}
+.tmix .tim button{min-height:28px;width:30px;padding:0;font-size:14px;border-radius:8px}
+.tmix .tim button:disabled{opacity:.35;cursor:default}
 .tacts{display:flex;gap:8px;flex-wrap:wrap}
 .tacts button{min-height:36px;padding:6px 12px;font-size:13px}
 .tacts .sure{border-color:var(--acc);color:var(--acc)}
@@ -651,7 +654,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 </script>
 <script>
 {
-/* ===== Beat Booth v2.3 — songs + albums + mic picker + YouTube beat recorded into takes =====
+/* ===== Beat Booth v2.4 — songs + albums + mic picker + YouTube beat recorded into takes =====
    Built by Claude (regular Claude chat, LONDON GEE MUSIC project), 2026-12-21.
    Rooms in the storage (IndexedDB "beat-booth" v3): albums, songs, beats, takes, meta.
    An ALBUM holds songs. A SONG has one beat (YouTube or MP3) + lyrics + an optional album. TAKES live inside a song.
@@ -730,6 +733,7 @@ function coverHTML(song, beat) {
     if (!S.coverUrls.has(song.id)) S.coverUrls.set(song.id, URL.createObjectURL(song.coverBlob));
     return `<img src="${S.coverUrls.get(song.id)}" alt="">`;
   }
+  if (beat?.thumbBlob) return `<img src="${thumbOf(beat)}" alt="" loading="lazy">`;
   if (beat && beat.kind === 'yt') return `<img src="${ytThumb(beat.ytId)}" data-yt="${esc(beat.ytId)}" alt="" loading="lazy">`;
   const name = song ? song.name : (beat ? beat.title : '?');
   return `<div class="gen" style="background:${COLORS[hashOf(name) % COLORS.length]}">${esc(initials(name))}</div>`;
@@ -737,6 +741,26 @@ function coverHTML(song, beat) {
 // YouTube sends a tiny grey picture when a video has no big thumbnail: swap to the smaller one.
 document.addEventListener('load', e => { const i = e.target; if (i.tagName === 'IMG' && i.dataset.yt && i.naturalWidth <= 120 && !i.dataset.fb) { i.dataset.fb = 1; i.src = `https://i.ytimg.com/vi/${encodeURIComponent(i.dataset.yt)}/mqdefault.jpg`; } }, true);
 document.addEventListener('error', e => { const i = e.target; if (i.tagName === 'IMG' && i.dataset.yt && !i.dataset.fb) { i.dataset.fb = 1; i.src = `https://i.ytimg.com/vi/${encodeURIComponent(i.dataset.yt)}/mqdefault.jpg`; } }, true);
+// Keep our own copy of each YouTube beat's thumbnail, so covers survive if the video or channel is deleted.
+const thumbUrls = new Map();
+const thumbOf = b => { if (!b?.thumbBlob) return null; if (!thumbUrls.has(b.id)) thumbUrls.set(b.id, URL.createObjectURL(b.thumbBlob)); return thumbUrls.get(b.id); };
+async function cacheThumb(b) {
+  if (!b || b.kind !== 'yt' || b.thumbBlob) return false;
+  for (const q of ['maxresdefault', 'mqdefault', 'hqdefault']) {
+    try {
+      const r = await fetch(`https://i.ytimg.com/vi/${encodeURIComponent(b.ytId)}/${q}.jpg`, {mode: 'cors'});
+      if (!r.ok) continue;
+      const blob = await r.blob();
+      if (blob.size > 2500 && /^image\//.test(blob.type)) { b.thumbBlob = blob; b.thumbSavedAt = Date.now(); await put('beats', b); return true; }
+    } catch {}
+  }
+  return false;
+}
+async function cacheAllThumbs() {
+  let changed = false;
+  for (const b of S.beats) if (b.kind === 'yt' && !b.thumbBlob) changed = (await cacheThumb(b)) || changed;
+  if (changed) { if (S.song) renderHero(); else renderSongs(); }
+}
 const beatLabel = b => !b ? 'No beat' : b.kind === 'yt' ? (b.title || 'YouTube beat') : (b.title || b.name || 'MP3 beat');
 
 /* ================= SONGS VIEW ================= */
@@ -889,7 +913,7 @@ async function lookupYt(id) {
   try {
     const r = await fetch('https://noembed.com/embed?url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id), {signal: nsAbort.signal});
     const j = await r.json();
-    if (pick && pick.kind === 'yt' && pick.ytId === id && j && j.title) { pick.title = j.title; pick.channel = j.author_name || pick.channel || ''; showPreview(); }
+    if (pick && pick.kind === 'yt' && pick.ytId === id && j && j.title) { pick.title = j.title; pick.channel = j.author_name || pick.channel || ''; pick.channelUrl = j.author_url || ''; showPreview(); }
   } catch {} finally { clearTimeout(t); }
 }
 function onUrl() {
@@ -929,8 +953,10 @@ async function beatFromPick(p) {
   if (p.kind === 'beat') return S.beats.find(b => b.id === p.beatId);
   if (p.kind === 'yt') {
     let b = S.beats.find(x => x.kind === 'yt' && x.ytId === p.ytId);
-    if (!b) { b = {id: uid(), kind: 'yt', ytId: p.ytId, url: p.url || 'https://www.youtube.com/watch?v=' + p.ytId, title: p.title || '', channel: p.channel || '', thumbUrl: ytThumb(p.ytId), createdAt: Date.now()}; await put('beats', b); S.beats.unshift(b); }
+    if (!b) { b = {id: uid(), kind: 'yt', ytId: p.ytId, url: p.url || 'https://www.youtube.com/watch?v=' + p.ytId, title: p.title || '', channel: p.channel || '', channelUrl: p.channelUrl || '', thumbUrl: ytThumb(p.ytId), createdAt: Date.now()}; await put('beats', b); S.beats.unshift(b); }
     else if ((p.title && !b.title) || (p.channel && !b.channel)) { b.title = b.title || p.title; b.channel = b.channel || p.channel; await put('beats', b); }
+    if (!b.channelUrl && p.channelUrl) { b.channelUrl = p.channelUrl; await put('beats', b); }
+    cacheThumb(b).then(ok => { if (ok && S.song && beatOf(S.song) === b) renderHero(); });
     return b;
   }
   const f = p.file, name = p.title;
@@ -943,7 +969,7 @@ async function beatFromPick(p) {
 function renderHero() {
   const s = S.song, b = beatOf(s);
   $('heroCover').innerHTML = coverHTML(s, b) + `<label class="covbtn filebtn">Change cover<input type="file" id="coverIn" accept="image/*"></label>`;
-  $('heroBg').style.backgroundImage = s.coverBlob ? `url("${S.coverUrls.get(s.id)}")` : b?.kind === 'yt' ? `url("https://i.ytimg.com/vi/${encodeURIComponent(b.ytId)}/mqdefault.jpg")` : 'none';
+  $('heroBg').style.backgroundImage = s.coverBlob ? `url("${S.coverUrls.get(s.id)}")` : b?.thumbBlob ? `url("${thumbOf(b)}")` : b?.kind === 'yt' ? `url("https://i.ytimg.com/vi/${encodeURIComponent(b.ytId)}/mqdefault.jpg")` : 'none';
   $('heroBg').style.backgroundColor = s.coverBlob || b?.kind === 'yt' ? '' : COLORS[hashOf(s.name) % COLORS.length];
   if (document.activeElement !== $('songName')) $('songName').value = s.name;
   $('albumSel').innerHTML = albumOptions(s.albumId || ''); $('albumNewHero').hidden = true;
@@ -1081,7 +1107,7 @@ async function showYt(id) {
 function metaFromYt(tries = 0) {
   const b = S.beat; if (!b || b.kind !== 'yt' || !S.yt?.getVideoData) return;
   const d = S.yt.getVideoData() || {};
-  if (d.video_id === b.ytId && d.title) {
+  if (d.video_id === b.ytId && d.title) { // only ever fills in or updates; a removed video never wipes what's saved
     if (b.title !== d.title || (d.author && b.channel !== d.author)) {
       b.title = d.title; if (d.author) b.channel = d.author; put('beats', b); if (S.song) renderHero(); writeIndex();
     }
@@ -1090,13 +1116,22 @@ function metaFromYt(tries = 0) {
 function ytError(code) {
   let msg = "YouTube won't play this video here. Some uploaders block their videos from playing in other apps. If you have the MP3, use Change beat and open it.";
   if (code === 'net') msg = "Couldn't reach YouTube. Check the internet, then open the song again.";
+  if (code === 100) msg = "This beat isn't on YouTube anymore (removed, made private, or the channel closed). The beat name, channel, cover and your takes are all still saved here, and takes that show “beat + voice” still play in full. To record new takes on this song, use Change beat and open the beat as an MP3.";
   $('ytErrMsg').textContent = msg + (typeof code === 'number' ? ` (YouTube error ${code})` : '');
   $('ytErr').hidden = false;
   if (S.waitYt) cancelRec();
 }
+function ytStarted() {
+  // the beat is now playing: from here on the take counts
+  if (!S.waitYt) return;
+  S.waitYt = false; clearTimeout(S.ytWaitT);
+  S.recFrom = S.yt.getCurrentTime(); S.lead = (performance.now() - S.recT0) / 1000;
+  if (S.tabT0) S.beatTrim = (performance.now() - S.tabT0) / 1000;
+  markRecording(true);
+}
 function onYtState(e) {
   if (e.data === 1) {
-    if (S.waitYt) { S.waitYt = false; S.recFrom = S.yt.getCurrentTime(); S.lead = (performance.now() - S.recT0) / 1000; if (S.tabT0) S.beatTrim = (performance.now() - S.tabT0) / 1000; markRecording(true); }
+    if (S.waitYt) ytStarted();
     if (S.pendingTake) { const p = S.pendingTake; S.pendingTake = null; startVoiceForYt(p); }
     metaFromYt();
   }
@@ -1138,7 +1173,6 @@ function loop() {
   if (looping) return; looping = true;
   const step = () => {
     if (S.beat?.kind === 'file') { drawWave(); updateTime(); }
-    if (S.recording) $('recTime').textContent = fmt(S.recMode === 'file' ? curPos() - S.recFrom : (performance.now() - S.recT0) / 1000 - S.lead);
     if (S.playingTake) takeProgress();
     if (S.isPlaying || S.recording || S.waitYt || S.playingTake) requestAnimationFrame(step); else { looping = false; if (S.beat?.kind === 'file') { drawWave(); updateTime(); } }
   };
@@ -1234,9 +1268,9 @@ async function startRec() {
   stopTake();
   if (S.beat.kind === 'file' && !S.buf) return toast('The beat is still loading. Give it a second.');
   if (S.beat.kind === 'yt' && !S.ytReady) return toast('YouTube is still loading. Give it a second.');
-  S.tabOk = false;
+  S.tabOk = false; $('recTime').textContent = 'Getting ready…';
   if (S.beat.kind === 'yt' && $('capBeat').checked) S.tabOk = await ensureTabAudio();
-  if (!await ensureMic()) return;
+  if (!await ensureMic()) { $('recTime').textContent = '0:00'; return; }
   const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
   S.chunks = []; S.bchunks = []; S.rec2 = null; S.tabT0 = 0; S.beatTrim = 0; S.recCancelled = false;
   S.rec = new MediaRecorder(S.recDest.stream, mime ? {mimeType: mime, audioBitsPerSecond: 192000} : {});
@@ -1255,23 +1289,29 @@ async function startRec() {
   S.rec.onstart = () => {
     S.recT0 = performance.now();
     if (S.recMode === 'file') { stopBeat(); S.recFrom = S.beatPos >= S.buf.duration - 1 ? 0 : S.beatPos; playBeat(S.recFrom); S.lead = (performance.now() - S.recT0) / 1000; markRecording(true); }
-    else { S.waitYt = true; $('recBtn').classList.add('on'); loop(); S.yt.setVolume(+$('beatVol').value); S.yt.playVideo(); }
+    else {
+      S.waitYt = true; $('recBtn').classList.add('on'); $('recTime').textContent = 'Starting…'; loop(); S.yt.setVolume(+$('beatVol').value);
+      if (S.yt.getPlayerState?.() === 1) ytStarted(); // the video was already playing: record from right here
+      else S.yt.playVideo();
+      clearTimeout(S.ytWaitT); S.ytWaitT = setTimeout(() => { if (S.waitYt && S.yt.getPlayerState?.() === 1) ytStarted(); }, 2500);
+    }
   };
   if (S.rec2) S.rec2.start(1000);
   S.rec.start(1000);
 }
-function markRecording(on) { S.recording = on; $('micSel').disabled = on; $('recBtn').classList.toggle('on', on); $('recBtn').setAttribute('aria-label', on ? 'Stop recording' : 'Record'); if (on) loop(); }
+function recClock() { if (S.recording) $('recTime').textContent = fmt(S.recMode === 'file' ? curPos() - S.recFrom : (performance.now() - S.recT0) / 1000 - S.lead); }
+function markRecording(on) { clearInterval(S.recTimer); if (on) { S.recTimer = setInterval(recClock, 250); recClock(); } S.recording = on; $('micSel').disabled = on; $('recBtn').classList.toggle('on', on); $('recBtn').setAttribute('aria-label', on ? 'Stop recording' : 'Record'); if (on) loop(); }
 function restoreMonitor() { if (S.monitorWas && S.monitor) { S.monitor.gain.value = $('hear').checked ? 1 : 0; S.monitorWas = 0; } }
 function stopRec() {
   if (!S.rec || S.rec.state === 'inactive') return;
   S.rec.stop(); if (S.rec2 && S.rec2.state !== 'inactive') S.rec2.stop();
   if (S.recMode === 'file') stopBeat(); else try { S.yt.pauseVideo(); } catch {}
-  markRecording(false); S.waitYt = false; restoreMonitor();
+  markRecording(false); S.waitYt = false; clearTimeout(S.ytWaitT); restoreMonitor();
 }
 function cancelRec() {
   S.recCancelled = true;
   if (S.rec && S.rec.state !== 'inactive') S.rec.stop(); if (S.rec2 && S.rec2.state !== 'inactive') S.rec2.stop();
-  markRecording(false); S.waitYt = false; restoreMonitor(); $('recBtn').classList.remove('on');
+  markRecording(false); S.waitYt = false; clearTimeout(S.ytWaitT); restoreMonitor(); $('recBtn').classList.remove('on'); $('recTime').textContent = '0:00';
 }
 const hasBeatTrack = t => t.beatKind === 'file' || !!t.beatAudio;
 async function beatSource(t) {
@@ -1287,9 +1327,10 @@ async function finishTake() {
   const t = {
     id: uid(), v: 2, songId: song.id, beatId: b.id, beatName: beatLabel(b), beatKind: b.kind, ytId: b.ytId || null,
     title: `Take ${n}`, createdAt: Date.now(), voice: blob, mime: blob.type,
-    beatFrom: S.recFrom, leadSec: S.lead, compMs: estimateLatencyMs(),
+    beatFrom: S.recFrom, leadSec: S.lead, compMs: estimateLatencyMs(), compDefault: null,
     beatVol: +$('beatVol').value / 100, voiceVol: 1, lyrics: S.lyricsAtRec || '', dur: 0, backedUp: false
   };
+  t.compDefault = t.compMs;
   if (S.bchunks && S.bchunks.length) {
     // the beat was recorded too: a real two-track take (beat track + voice track)
     t.beatAudio = new Blob(S.bchunks, {type: S.rec2?.mimeType || 'audio/webm'}); t.beatTrim = S.beatTrim || 0; t.beatVol = 1; t.v = 3;
@@ -1377,7 +1418,7 @@ function takeHTML(t) {
   <div class="tmix">
     <label>Beat <input type="range" data-act="bvol" min="0" max="${t.beatAudio ? 200 : 100}" value="${Math.round(t.beatVol * 100)}"><output>${Math.round(t.beatVol * 100)}%</output></label>
     <label>Voice <input type="range" data-act="vvol" min="0" max="250" value="${Math.round(t.voiceVol * 100)}"><output>${Math.round(t.voiceVol * 100)}%</output></label>
-    <label>Timing <input type="range" data-act="comp" min="-300" max="400" step="5" value="${t.compMs}"><output>${t.compMs} ms</output></label>
+    <label class="tim">Timing <input type="range" data-act="comp" min="-300" max="400" step="5" value="${t.compMs}"><output>${t.compMs} ms</output><button type="button" data-act="compreset" title="Back to how it was recorded (${t.compDefault ?? t.compMs} ms)" aria-label="Reset timing to default"${t.compMs === (t.compDefault ?? t.compMs) ? ' disabled' : ''}>↺</button></label>
   </div>
   <div class="tacts">
     <button data-act="export">${hasBeatTrack(t) ? 'Save song as MP3' : 'Save voice'}</button>
@@ -1403,6 +1444,12 @@ $('takes').addEventListener('click', async e => {
   else if (act === 'lyr') { const p = card.querySelector('.tlyr'); p.hidden = !p.hidden; }
   else if (act === 'export') exportTake(t, hasBeatTrack(t) ? 'mix' : 'voice');
   else if (act === 'voice') exportTake(t, 'voice');
+  else if (act === 'compreset') {
+    const def = t.compDefault ?? t.compMs, sl = card.querySelector('[data-act=comp]');
+    t.compMs = def; sl.value = def; sl.nextElementSibling.textContent = def + ' ms'; btn.disabled = true; saveTakeSoon(t);
+    if (S.playingTake?.id === t.id) { stopTake(); playTake(t.id); }
+    toast(`Timing back to default (${def} ms).`);
+  }
   else if (act === 'del') {
     if (!btn.classList.contains('sure')) { btn.classList.add('sure'); btn.textContent = 'Sure? Delete'; setTimeout(() => { if (btn.isConnected) { btn.classList.remove('sure'); btn.textContent = 'Delete'; } }, 4000); return; }
     if (S.playingTake?.id === t.id) stopTake();
@@ -1418,7 +1465,7 @@ $('takes').addEventListener('input', e => {
   if (act === 'title') t.title = el.value.slice(0, 80) || 'Untitled take';
   else if (act === 'bvol') { t.beatVol = el.value / 100; out.textContent = el.value + '%'; const p = S.playingTake; if (p?.id === t.id) { if (p.bg) p.bg.gain.value = t.beatVol; if (p.kind === 'yt') S.yt.setVolume(+el.value); } }
   else if (act === 'vvol') { t.voiceVol = el.value / 100; out.textContent = el.value + '%'; if (S.playingTake?.id === t.id) S.playingTake.vg.gain.value = t.voiceVol; }
-  else if (act === 'comp') { t.compMs = +el.value; out.textContent = el.value + ' ms'; }
+  else if (act === 'comp') { t.compMs = +el.value; out.textContent = el.value + ' ms'; const rb = card.querySelector('[data-act=compreset]'); if (rb) rb.disabled = t.compMs === (t.compDefault ?? t.compMs); }
   saveTakeSoon(t);
 });
 $('takes').addEventListener('keydown', e => { if (e.target.dataset.act === 'title' && e.key === 'Enter') { e.preventDefault(); e.target.blur(); } });
@@ -1486,7 +1533,7 @@ async function songDir(song) {
 }
 function songInfoText(song) {
   const b = beatOf(song);
-  return `${song.name}\n\nBeat: ${beatLabel(b)}${b?.channel ? '\nChannel: ' + b.channel : ''}${b?.kind === 'yt' ? '\nYouTube: https://www.youtube.com/watch?v=' + b.ytId + '\nThumbnail: ' + ytThumb(b.ytId) : ''}${albumOf(song) ? '\nAlbum: ' + albumOf(song).name : ''}\nStarted: ${new Date(song.createdAt).toLocaleString()}\n\nLyrics:\n${song.lyrics || ''}`;
+  return `${song.name}\n\nBeat: ${beatLabel(b)}${b?.channel ? '\nChannel: ' + b.channel : ''}${b?.channelUrl ? '\nChannel link: ' + b.channelUrl : ''}${b?.kind === 'yt' ? '\nYouTube: https://www.youtube.com/watch?v=' + b.ytId + '\nThumbnail: ' + ytThumb(b.ytId) : ''}${albumOf(song) ? '\nAlbum: ' + albumOf(song).name : ''}\nStarted: ${new Date(song.createdAt).toLocaleString()}\n\nLyrics:\n${song.lyrics || ''}`;
 }
 async function backupCover(song) {
   if (!S.folder) return;
@@ -1494,6 +1541,7 @@ async function backupCover(song) {
     const dir = await songDir(song);
     if (song.coverBlob) return await writeFile(dir, 'cover.' + ((song.coverBlob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg')), song.coverBlob);
     const b = beatOf(song);
+    if (b?.thumbBlob) return await writeFile(dir, 'cover.jpg', b.thumbBlob);
     if (b?.kind === 'yt') {
       for (const q of ['maxresdefault', 'hqdefault']) {
         try { const r = await fetch(`https://i.ytimg.com/vi/${encodeURIComponent(b.ytId)}/${q}.jpg`); if (r.ok) { const blob = await r.blob(); if (blob.size > 3000) { await writeFile(dir, 'cover.jpg', blob); return; } } } catch {}
@@ -1641,8 +1689,10 @@ async function boot() {
     S.songs = await all('songs');
     S.albums = await all('albums');
     await migrateV1();
+    for (const t of S.takes) if (t.compDefault == null) { t.compDefault = t.compMs; await put('takes', t); }
   } catch (e) { console.error(e); toast('Could not open your saved songs. Chrome may be blocking storage for this site.'); }
   await restoreFolder(); storeInfo(); listMics();
+  setTimeout(cacheAllThumbs, 1500);
   try { navigator.storage?.persist?.(); } catch {}
   route();
 }
@@ -1655,10 +1705,10 @@ boot();
    - BeatBooth.listSongs() / listTakes() / listBeats() -> plain data (no audio)
    - BeatBooth.getTakeAudio(id) -> the voice recording as a Blob
    - BeatBooth.addBackupTarget({id, name, ready(), saveTake(take)}) -> every new take is also sent there */
-const publicSong = s => { const b = beatOf(s); return {id: s.id, schema: 3, name: s.name, albumId: s.albumId || null, album: albumOf(s)?.name || null, createdAt: s.createdAt, updatedAt: s.updatedAt, lyrics: s.lyrics || '', beat: b ? {id: b.id, kind: b.kind, title: beatLabel(b), channel: b.channel || '', youtubeUrl: b.kind === 'yt' ? 'https://www.youtube.com/watch?v=' + b.ytId : null, thumbnail: b.kind === 'yt' ? ytThumb(b.ytId) : null} : null, takeIds: takesOf(s).map(t => t.id)}; };
+const publicSong = s => { const b = beatOf(s); return {id: s.id, schema: 3, name: s.name, albumId: s.albumId || null, album: albumOf(s)?.name || null, createdAt: s.createdAt, updatedAt: s.updatedAt, lyrics: s.lyrics || '', beat: b ? {id: b.id, kind: b.kind, title: beatLabel(b), channel: b.channel || '', channelUrl: b.channelUrl || null, coverSaved: !!b.thumbBlob, youtubeUrl: b.kind === 'yt' ? 'https://www.youtube.com/watch?v=' + b.ytId : null, thumbnail: b.kind === 'yt' ? ytThumb(b.ytId) : null} : null, takeIds: takesOf(s).map(t => t.id)}; };
 const publicTake = t => ({id: t.id, schema: 2, songId: t.songId, title: t.title, beatId: t.beatId, beatName: t.beatName, beatKind: t.beatKind, ytId: t.ytId, createdAt: t.createdAt, durationSec: Math.round(t.dur * 10) / 10, hasBeatTrack: hasBeatTrack(t), beatFromSec: t.beatFrom, timingMs: t.compMs, beatVol: t.beatVol, voiceVol: t.voiceVol, lyrics: t.lyrics, backedUp: !!t.backedUp});
 window.BeatBooth = Object.freeze({
-  version: '2.3',
+  version: '2.4',
   on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
   listAlbums: () => S.albums.map(a => ({id: a.id, name: a.name, createdAt: a.createdAt, songIds: S.songs.filter(s => s.albumId === a.id).map(s => s.id)})),
   listSongs: () => S.songs.map(publicSong),
