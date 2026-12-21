@@ -1,0 +1,10 @@
+# Beat Booth — version list
+
+Old versions are never deleted. They're renamed and kept in `versions/`, and you can still open them at
+https://voseen16-collab.github.io/beat-booth/versions/<file name>
+
+| Date | Old name | New name | Why | Done by |
+|---|---|---|---|---|
+| 2026-12-21 | index.html (v1.0.1) | versions/beat-booth-v1.0.1.html | Replaced by v2.1: songs library with album covers, takes inside songs, albums, YouTube title/channel/link/thumbnail saved, beat search that warns when you already recorded on a beat | Regular Claude chat, LONDON GEE MUSIC project |
+
+Note: the old version shares the same storage on this site. Opening it after v2.1 has run won't harm your songs, but only v2.1 understands albums and songs, so stick to the main link.
