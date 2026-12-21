@@ -41,13 +41,19 @@ header h1 b{color:var(--acc)}
 .dot.on{background:var(--ok)}
 .net{background:var(--warn);color:#110f14;font-weight:600;padding:3px 10px;border-radius:99px}
 #installBtn{min-height:34px;padding:4px 14px}
+#storeInfo{min-height:32px;padding:3px 10px;font-size:13px;color:var(--mute)}
+.stg{display:grid;gap:8px}
+.stg div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:10px 12px;background:var(--bg);border:1px solid var(--line);border-radius:12px}
+.stg b{font-variant-numeric:tabular-nums}
+.stg span{color:var(--mute);font-size:13px;grid-column:1/-1}
+.keep{color:var(--ok);font-weight:600}
 </style>
 <header>
   <h1><a href="#songs">Beat <b>Booth</b></a></h1>
   <div class="store">
     <span id="netInfo" class="net" hidden></span>
     <button id="installBtn" class="primary" hidden>Install app</button>
-    <span id="storeInfo"></span>
+    <button id="storeInfo" class="ghost" title="See what's stored and clear the cache"></button>
     <span id="folderInfo"><span class="dot"></span>No backup folder yet</span>
     <button id="folderBtn">Choose backup folder</button>
   </div>
@@ -351,6 +357,15 @@ dialog{max-height:92vh;overflow:auto}
     <div id="nsAlready"></div>
     <div id="nsUsedWrap" hidden><div class="usedhead"><b>Used this beat before? Search for it</b><input id="nsBeatQ" class="field" type="search" placeholder="Beat name or channel" aria-label="Search your beats"></div><div class="used" id="nsUsed"></div></div>
     <div class="dlgacts"><button type="button" id="dlgCancel">Cancel</button><button type="submit" class="primary" id="dlgOk">Create song</button></div>
+  </form>
+</dialog>
+<dialog id="stgDlg" aria-labelledby="stgTitle">
+  <form method="dialog" id="stgForm">
+    <h2 id="stgTitle">Storage on this Mac</h2>
+    <div class="stg" id="stgList"></div>
+    <p style="color:var(--mute);font-size:13px;margin:0"><b style="color:var(--ink)">Clear cache</b> only removes the app's spare copy and temporary sound loaded for playback. Your songs, takes, voice tracks, beat tracks, lyrics and covers are never touched. If you're online, the app reloads with the newest version.</p>
+    <p style="color:var(--mute);font-size:13px;margin:0">Careful in Chrome's own settings: "Cached images and files" is safe, but "Cookies and other site data" deletes your songs. Keep a backup folder for that reason.</p>
+    <div class="dlgacts"><button type="button" id="stgClose">Close</button><button type="button" class="primary" id="clearCache">Clear cache</button></div>
   </form>
 </dialog>
 <div id="toast" role="status"></div>
@@ -667,7 +682,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 </script>
 <script>
 {
-/* ===== Beat Booth v2.6 (seek bar on takes; works offline, installable) — songs + albums + mic picker + YouTube beat recorded into takes =====
+/* ===== Beat Booth v2.7 (one take plays at a time, Clear cache, mix versions; seek bar; offline) — songs + albums + mic picker + YouTube beat recorded into takes =====
    Built by Claude (regular Claude chat, LONDON GEE MUSIC project), 2026-12-21.
    Rooms in the storage (IndexedDB "beat-booth" v3): albums, songs, beats, takes, meta.
    An ALBUM holds songs. A SONG has one beat (YouTube or MP3) + lyrics + an optional album. TAKES live inside a song.
@@ -720,7 +735,7 @@ const S = {
   rec: null, chunks: [], recording: false, recMode: null, recFrom: 0, lead: 0, recT0: 0, waitYt: false,
   yt: null, ytReady: false, ytApi: null, pendingTake: null, ytCued: null,
   playingTake: null, folder: null, folderWaiting: null, freshTake: null,
-  takePos: {}, seeking: null,
+  takePos: {}, seeking: null, playToken: 0,
   vcache: new Map(), bcache: new Map(), coverUrls: new Map()
 };
 const listeners = {};
@@ -1368,8 +1383,9 @@ async function finishTake() {
 }
 
 /* ---------- takes ---------- */
-function stopAll() { if (S.recording || S.waitYt) stopRec(); stopBeat(); stopTake(); }
+function stopAll() { if (S.recording || S.waitYt) stopRec(); stopBeat(); stopTake(); if (S.yt && S.ytReady) try { S.yt.pauseVideo(); } catch {} } // only one thing plays at a time, the YouTube beat on the page included
 function stopTake(ended) {
+  S.playToken++; // any play that is still loading is now cancelled
   const p = S.playingTake; if (!p) return;
   // pausing remembers where you were (like a music player); reaching the end goes back to the start
   if (!p.waiting && S.ctx) S.takePos[p.id] = ended ? 0 : Math.max(0, Math.min(p.len, S.ctx.currentTime - p.t0));
@@ -1395,8 +1411,15 @@ async function playTake(id, at) {
   }
   at = Math.max(0, Math.min(at, takeLen(t) - 0.2)); if (at < 0.05) at = 0;
   stopAll();
-  const c = ensureCtx(); await c.resume();
+  const token = ++S.playToken;
+  const cancelled = () => {
+    if (token === S.playToken) return false;
+    if (S.playingTake?.id !== id) { const card = document.querySelector(`.take[data-id="${id}"]`); if (card) { card.classList.remove('playing'); card.querySelector('.tplay').textContent = '▶'; } }
+    return true;
+  };
+  const c = ensureCtx(); await c.resume(); if (cancelled()) return;
   let vb; try { vb = await voiceBuffer(t); } catch { return toast("Couldn't open this take's audio."); }
+  if (cancelled()) return;
   const off = t.leadSec + t.compMs / 1000;
   const vg = c.createGain(); vg.gain.value = t.voiceVol; vg.connect(c.destination);
   const vs = c.createBufferSource(); vs.buffer = vb; vs.connect(vg);
@@ -1407,6 +1430,7 @@ async function playTake(id, at) {
   if (hasBeatTrack(t)) {
     // a real two-track take: beat track + voice track play together, no YouTube needed
     let src = null; try { src = await beatSource(t); } catch {}
+    if (cancelled()) return;
     if (!src) toast('The beat for this take is gone, so only your voice will play.');
     const bg = c.createGain(); bg.gain.value = t.beatVol; bg.connect(c.destination);
     const nodes = [vs], when = c.currentTime + 0.08;
@@ -1416,16 +1440,18 @@ async function playTake(id, at) {
   } else {
     S.playingTake = {id, kind: 'yt', nodes: [vs], vg, t0: 0, len: takeLen(t), waiting: true};
     if (beat && S.beat !== beat) await setBeat(beat);
+    if (cancelled()) return;
     try { await loadYtApi(); } catch { stopTake(); return ytError('net'); }
+    if (cancelled()) return;
     const go = () => { S.pendingTake = {t, vs, off, at, startVoice}; S.yt.setVolume(Math.round(t.beatVol * 100)); S.ytCued = t.ytId; S.yt.loadVideoById({videoId: t.ytId, startSeconds: t.beatFrom + at}); };
     if (S.yt && S.ytReady) go();
-    else { await showYt(t.ytId); const wait = setInterval(() => { if (S.ytReady) { clearInterval(wait); if (S.playingTake?.id === id) go(); } }, 200); }
+    else { await showYt(t.ytId); const wait = setInterval(() => { if (token !== S.playToken) return clearInterval(wait); if (S.ytReady) { clearInterval(wait); if (S.playingTake?.id === id) go(); } }, 200); }
   }
   vs.onended = () => { if (S.playingTake?.id === id && S.playingTake.nodes[0] === vs) stopTake(true); };
   loop();
 }
 function startVoiceForYt({t, off, at, startVoice}) {
-  if (!S.playingTake || S.playingTake.id !== t.id) return;
+  if (!S.playingTake || S.playingTake.id !== t.id || S.playingTake.waiting !== true) return;
   const when = S.ctx.currentTime + 0.02;
   startVoice(when, off);
   S.playingTake.t0 = when - at; S.playingTake.waiting = false;
@@ -1477,7 +1503,7 @@ function takeHTML(t) {
   </div>
   <div class="tacts">
     <button data-act="export">${hasBeatTrack(t) ? 'Save song as MP3' : 'Save voice'}</button>
-    ${hasBeatTrack(t) ? '<button data-act="voice">Voice only</button>' : ''}
+    ${hasBeatTrack(t) ? '<button data-act="voice">Voice only</button><button data-act="beatonly">Beat only</button>' : ''}
     <button data-act="lyr">Lyrics</button>
     <button data-act="del" class="ghost">Delete</button>
   </div>
@@ -1499,6 +1525,7 @@ $('takes').addEventListener('click', async e => {
   else if (act === 'lyr') { const p = card.querySelector('.tlyr'); p.hidden = !p.hidden; }
   else if (act === 'export') exportTake(t, hasBeatTrack(t) ? 'mix' : 'voice');
   else if (act === 'voice') exportTake(t, 'voice');
+  else if (act === 'beatonly') exportTake(t, 'beat');
   else if (act === 'compreset') {
     const def = t.compDefault ?? t.compMs, sl = card.querySelector('[data-act=comp]');
     t.compMs = def; sl.value = def; sl.nextElementSibling.textContent = def + ' ms'; btn.disabled = true; saveTakeSoon(t);
@@ -1532,15 +1559,16 @@ $('takes').addEventListener('focusout', e => {
 $('takes').addEventListener('change', e => { if (e.target.dataset.act === 'comp') { const card = e.target.closest('.take'); if (S.playingTake?.id === card.dataset.id) { const id = card.dataset.id; stopTake(); playTake(id); } } }); // stopTake keeps the spot, playTake resumes there
 
 /* ---------- export ---------- */
-async function renderMix(t) {
+async function renderMix(t, o = {}) {
+  const beatVol = o.beatVol ?? t.beatVol, voiceVol = o.voiceVol ?? t.voiceVol;
   const vb = await voiceBuffer(t); let src = null; try { src = await beatSource(t); } catch {}
   const bb = src?.buf, from = src?.from || 0;
   const off = t.leadSec + t.compMs / 1000, sr = 44100;
   let len = vb.duration - off; if (bb) len = Math.min(len, bb.duration - from); len = Math.max(0.5, len) + 0.3;
   const oc = new OfflineAudioContext(2, Math.ceil(len * sr), sr);
-  const vg = oc.createGain(); vg.gain.value = t.voiceVol; vg.connect(oc.destination);
+  const vg = oc.createGain(); vg.gain.value = voiceVol; vg.connect(oc.destination);
   const vs = oc.createBufferSource(); vs.buffer = vb; vs.connect(vg); if (off >= 0) vs.start(0, off); else vs.start(-off, 0);
-  if (bb) { const bg = oc.createGain(); bg.gain.value = t.beatVol; bg.connect(oc.destination); const bs = oc.createBufferSource(); bs.buffer = bb; bs.connect(bg); bs.start(0, from); }
+  if (bb) { const bg = oc.createGain(); bg.gain.value = beatVol; bg.connect(oc.destination); const bs = oc.createBufferSource(); bs.buffer = bb; bs.connect(bg); bs.start(0, from); }
   const out = await oc.startRendering();
   let peak = 0; for (let ch = 0; ch < 2; ch++) { const d = out.getChannelData(ch); for (let i = 0; i < d.length; i += 4) { const v = Math.abs(d[i]); if (v > peak) peak = v; } }
   if (peak > 0.98) { const k = 0.98 / peak; for (let ch = 0; ch < 2; ch++) { const d = out.getChannelData(ch); for (let i = 0; i < d.length; i++) d[i] *= k; } }
@@ -1564,19 +1592,22 @@ function toWav(ab) {
 }
 function download(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000); }
 async function exportTake(t, kind) {
+  // Each save is its own file, named after how it was mixed, so different versions never overwrite each other.
   const song = S.songs.find(s => s.id === t.songId);
   const base = `${safe(song?.name || t.beatName)} - ${safe(t.title)}`;
+  const pct = v => Math.round(v * 100);
   try {
-    if (kind === 'voice') { download(t.voice, `${base} (voice).${/mp4/.test(t.mime) ? 'm4a' : 'webm'}`); return; }
-    toast('Mixing your take…', 10000);
-    const ab = await renderMix(t);
+    if (kind === 'voice') { download(t.voice, `${base} (voice only).${/mp4/.test(t.mime) ? 'm4a' : 'webm'}`); return; }
+    toast(kind === 'beat' ? 'Getting the beat track…' : 'Mixing your take…', 10000);
+    const ab = await renderMix(t, kind === 'beat' ? {voiceVol: 0, beatVol: Math.max(t.beatVol, 0.01)} : {});
     let blob, ext = 'mp3';
     try { blob = toMp3(ab); } catch { blob = toWav(ab); ext = 'wav'; }
-    const name = `${base}.${ext}`;
+    const label = kind === 'beat' ? 'beat only' : t.beatVol === 0 ? `voice only mix, voice ${pct(t.voiceVol)}%` : `beat ${pct(t.beatVol)}% voice ${pct(t.voiceVol)}%${t.compMs !== (t.compDefault ?? t.compMs) ? ` timing ${t.compMs}ms` : ''}`;
+    const name = `${base} (${label}).${ext}`;
     download(blob, name);
     if (S.folder && song) { try { const dir = await songDir(song); await writeFile(dir, name, blob); } catch {} }
-    toast(`Saved ${name}`);
-  } catch (e) { console.error(e); toast("Couldn't make the mix. Try again, or save the voice only."); }
+    toast(`Saved “${name}”${S.folder ? ' (also in your backup folder)' : ''}`, 5000);
+  } catch (e) { console.error(e); toast("Couldn't make the file. Try again, or save the voice only."); }
 }
 
 /* ---------- backup: folder on the Mac + plug port ---------- */
@@ -1611,8 +1642,10 @@ const folderTarget = {
     const song = S.songs.find(s => s.id === t.songId); if (!song) return;
     const dir = await songDir(song);
     const base = `${stamp(t.createdAt)} ${safe(t.title)}`, ext = /mp4/.test(t.mime) ? 'm4a' : 'webm';
-    if (t.savedAs && t.savedAs !== base) { for (const f of [`${t.savedAs} voice.${ext}`, `${t.savedAs} lyrics.txt`, `${t.savedAs} song.mp3`]) { try { await dir.removeEntry(f); } catch {} } t.mixSaved = null; }
+    if (t.savedAs && t.savedAs !== base) { for (const f of [`${t.savedAs} voice.${ext}`, `${t.savedAs} beat.webm`, `${t.savedAs} lyrics.txt`, `${t.savedAs} song.mp3`]) { try { await dir.removeEntry(f); } catch {} } t.mixSaved = null; }
     await writeFile(dir, `${base} voice.${ext}`, t.voice);
+    if (t.beatAudio) t.beatSaved = true;
+    if (t.beatAudio) await writeFile(dir, `${base} beat.${/mp4/.test(t.beatAudio.type) ? 'm4a' : 'webm'}`, t.beatAudio); // the beat track on its own, kept separate
     await writeFile(dir, `${base} lyrics.txt`, `${t.title}\nSong: ${song.name}\nBeat: ${t.beatName}${t.ytId ? '\nYouTube: https://www.youtube.com/watch?v=' + t.ytId : ''}\nRecorded: ${new Date(t.createdAt).toLocaleString()}\n\n${t.lyrics || ''}`);
     t.savedAs = base;
     await writeFile(dir, 'song info.txt', songInfoText(song));
@@ -1652,6 +1685,7 @@ async function backupAll() {
   const todo = S.takes.filter(t => !t.backedUp);
   for (const t of todo) { try { await folderTarget.saveTake(t); t.backedUp = true; await put('takes', t); } catch (e) { console.error(e); } }
   for (const t of S.takes) if (t.backedUp && hasBeatTrack(t) && t.mixSaved !== t.savedAs) await saveMixToFolder(t);
+  for (const t of S.takes) if (t.backedUp && t.beatAudio && !t.beatSaved) { try { await folderTarget.saveTake(t); t.beatSaved = true; await put('takes', t); } catch {} }
   for (const s of S.songs) if (!s.coverSaved) { await backupCover(s); s.coverSaved = true; put('songs', s); }
   await writeIndex(); if (S.song) renderTakes();
   if (todo.length) toast(`Backed up ${todo.length} take${todo.length > 1 ? 's' : ''} to your folder.`);
@@ -1680,9 +1714,32 @@ async function restoreFolder() {
   try { const h = await get('meta', 'folder'); if (h) { if (await h.queryPermission({mode: 'readwrite'}) === 'granted') S.folder = h; else S.folderWaiting = h; } } catch {}
   folderStatus();
 }
+const mb = n => (n / 1048576).toFixed(1) + ' MB';
 async function storeInfo() {
-  try { const e = await navigator.storage.estimate(); $('storeInfo').textContent = `${(e.usage / 1048576).toFixed(1)} MB on this Mac`; } catch {}
+  try { const e = await navigator.storage.estimate(); $('storeInfo').textContent = `${mb(e.usage)} on this Mac`; } catch {}
 }
+async function openStorage() {
+  let e = {}; try { e = await navigator.storage.estimate(); } catch {}
+  const d = e.usageDetails || {}, songsBytes = d.indexedDB ?? e.usage ?? 0, cacheBytes = (d.caches || 0) + (d.serviceWorkerRegistrations || 0);
+  let persisted = false; try { persisted = await navigator.storage.persisted(); } catch {}
+  const voice = S.takes.reduce((n, t) => n + (t.voice?.size || 0), 0), beatTr = S.takes.reduce((n, t) => n + (t.beatAudio?.size || 0), 0), mp3s = S.beats.reduce((n, b) => n + (b.blob?.size || 0), 0);
+  $('stgList').innerHTML = `
+    <div><span class="keep">Kept safe, never cleared</span><b></b>Songs, takes and lyrics<b>${mb(songsBytes)}</b><span>${S.songs.length} songs · ${S.takes.length} takes. Voice tracks ${mb(voice)}, recorded beat tracks ${mb(beatTr)}, MP3 beats ${mb(mp3s)}.</span></div>
+    <div>Cache: spare copy of the app, fonts${S.vcache.size + S.bcache.size ? ', sound loaded for playback' : ''}<b>${mb(cacheBytes)}</b><span>Safe to clear. It comes back by itself next time you're online.</span></div>
+    <div>Protected from Chrome clean-ups<b>${persisted ? 'Yes' : 'Not yet'}</b><span>${persisted ? 'Chrome will not delete your songs to make space.' : 'Installing the app (Install app button) usually switches this on.'}</span></div>`;
+  $('stgDlg').showModal();
+}
+$('storeInfo').onclick = openStorage;
+$('stgClose').onclick = () => $('stgDlg').close();
+$('clearCache').onclick = async () => {
+  stopAll();
+  S.vcache.clear(); S.bcache.clear();
+  for (const u of thumbUrls.values()) URL.revokeObjectURL(u); thumbUrls.clear();
+  let n = 0; try { for (const k of await caches.keys()) { await caches.delete(k); n++; } } catch {}
+  $('stgDlg').close();
+  toast(`Cache cleared${n ? '' : ' (it was already empty)'}. Your songs and takes are untouched.`, 4000);
+  if (navigator.onLine) setTimeout(() => location.reload(), 900); else storeInfo();
+};
 
 /* ---------- lyrics ---------- */
 let lyT;
@@ -1781,7 +1838,7 @@ if (matchMedia('(display-mode: standalone)').matches) $('installBtn').hidden = t
 const publicSong = s => { const b = beatOf(s); return {id: s.id, schema: 3, name: s.name, albumId: s.albumId || null, album: albumOf(s)?.name || null, createdAt: s.createdAt, updatedAt: s.updatedAt, lyrics: s.lyrics || '', beat: b ? {id: b.id, kind: b.kind, title: beatLabel(b), channel: b.channel || '', channelUrl: b.channelUrl || null, coverSaved: !!b.thumbBlob, youtubeUrl: b.kind === 'yt' ? 'https://www.youtube.com/watch?v=' + b.ytId : null, thumbnail: b.kind === 'yt' ? ytThumb(b.ytId) : null} : null, takeIds: takesOf(s).map(t => t.id)}; };
 const publicTake = t => ({id: t.id, schema: 2, songId: t.songId, title: t.title, beatId: t.beatId, beatName: t.beatName, beatKind: t.beatKind, ytId: t.ytId, createdAt: t.createdAt, durationSec: Math.round(t.dur * 10) / 10, hasBeatTrack: hasBeatTrack(t), beatFromSec: t.beatFrom, timingMs: t.compMs, beatVol: t.beatVol, voiceVol: t.voiceVol, lyrics: t.lyrics, backedUp: !!t.backedUp});
 window.BeatBooth = Object.freeze({
-  version: '2.6',
+  version: '2.7',
   on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
   listAlbums: () => S.albums.map(a => ({id: a.id, name: a.name, createdAt: a.createdAt, songIds: S.songs.filter(s => s.albumId === a.id).map(s => s.id)})),
   listSongs: () => S.songs.map(publicSong),
