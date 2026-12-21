@@ -282,8 +282,13 @@ header h1 b{color:var(--acc)}
 .ttitle:hover,.ttitle:focus{border-color:var(--line);background:var(--bg)}
 .namehint{font-size:12px;color:var(--warn);font-weight:600}
 .tmeta{color:var(--mute);font-size:13px;overflow-wrap:anywhere}
-.tprog{height:4px;background:var(--bg);border-radius:2px;margin-top:8px;overflow:hidden}
-.tprog i{display:block;height:100%;width:0;background:var(--acc)}
+.tline{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;margin-top:8px;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
+.tprog{position:relative;height:22px;cursor:pointer;touch-action:none;outline:none}
+.tprog::before{content:"";position:absolute;left:0;right:0;top:50%;height:6px;margin-top:-3px;background:var(--bg);border-radius:3px}
+.tprog i{position:absolute;left:0;top:50%;height:6px;margin-top:-3px;width:0;background:var(--acc);border-radius:3px}
+.tprog b{position:absolute;top:50%;left:0;width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;background:var(--ink);box-shadow:0 1px 6px rgba(0,0,0,.5);transition:transform .1s}
+.tprog:hover b,.tprog.drag b,.tprog:focus-visible b{transform:scale(1.25)}
+.tprog:focus-visible::before{outline:2px solid var(--acc);outline-offset:4px}
 .tmix{display:grid;gap:4px;font-size:12px;color:var(--mute)}
 .tmix label{display:grid;grid-template-columns:3.6em minmax(0,1fr) 4.2em;gap:8px;align-items:center}
 .tmix output{text-align:right;font-variant-numeric:tabular-nums}
@@ -662,7 +667,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 </script>
 <script>
 {
-/* ===== Beat Booth v2.5 (works offline, installable) — songs + albums + mic picker + YouTube beat recorded into takes =====
+/* ===== Beat Booth v2.6 (seek bar on takes; works offline, installable) — songs + albums + mic picker + YouTube beat recorded into takes =====
    Built by Claude (regular Claude chat, LONDON GEE MUSIC project), 2026-12-21.
    Rooms in the storage (IndexedDB "beat-booth" v3): albums, songs, beats, takes, meta.
    An ALBUM holds songs. A SONG has one beat (YouTube or MP3) + lyrics + an optional album. TAKES live inside a song.
@@ -715,6 +720,7 @@ const S = {
   rec: null, chunks: [], recording: false, recMode: null, recFrom: 0, lead: 0, recT0: 0, waitYt: false,
   yt: null, ytReady: false, ytApi: null, pendingTake: null, ytCued: null,
   playingTake: null, folder: null, folderWaiting: null, freshTake: null,
+  takePos: {}, seeking: null,
   vcache: new Map(), bcache: new Map(), coverUrls: new Map()
 };
 const listeners = {};
@@ -1363,17 +1369,31 @@ async function finishTake() {
 
 /* ---------- takes ---------- */
 function stopAll() { if (S.recording || S.waitYt) stopRec(); stopBeat(); stopTake(); }
-function stopTake() {
+function stopTake(ended) {
   const p = S.playingTake; if (!p) return;
+  // pausing remembers where you were (like a music player); reaching the end goes back to the start
+  if (!p.waiting && S.ctx) S.takePos[p.id] = ended ? 0 : Math.max(0, Math.min(p.len, S.ctx.currentTime - p.t0));
   S.playingTake = null; S.pendingTake = null;
   p.nodes.forEach(n => { try { n.stop(); } catch {} });
   if (p.kind === 'yt') try { S.yt.pauseVideo(); } catch {}
   const el = document.querySelector(`.take[data-id="${p.id}"]`);
-  if (el) { el.classList.remove('playing'); el.querySelector('.tplay').textContent = '▶'; el.querySelector('.tprog i').style.width = '0'; }
+  if (el) { el.classList.remove('playing'); el.querySelector('.tplay').textContent = '▶'; setSeekUI(p.id, S.takePos[p.id] || 0); }
 }
-async function playTake(id) {
+function takeLen(t) { return Math.max(0.5, t.dur || 0.5); }
+function setSeekUI(id, sec) {
+  const card = document.querySelector(`.take[data-id="${id}"]`); if (!card) return;
+  const t = S.takes.find(x => x.id === id), len = t ? takeLen(t) : 1;
+  const bar = card.querySelector('.tprog'), cur = card.querySelector('.tcur');
+  if (bar) { bar.style.setProperty('--p', Math.min(100, Math.max(0, sec / len * 100)) + '%'); bar.setAttribute('aria-valuenow', Math.round(sec)); }
+  if (cur) cur.textContent = fmt(sec);
+}
+async function playTake(id, at) {
   const t = S.takes.find(x => x.id === id); if (!t) return;
-  if (S.playingTake?.id === id) return stopTake();
+  if (at === undefined) {
+    if (S.playingTake?.id === id) return stopTake(); // the round button pauses
+    at = S.takePos[id] || 0;                          // ...and plays again from where you paused
+  }
+  at = Math.max(0, Math.min(at, takeLen(t) - 0.2)); if (at < 0.05) at = 0;
   stopAll();
   const c = ensureCtx(); await c.resume();
   let vb; try { vb = await voiceBuffer(t); } catch { return toast("Couldn't open this take's audio."); }
@@ -1381,7 +1401,8 @@ async function playTake(id) {
   const vg = c.createGain(); vg.gain.value = t.voiceVol; vg.connect(c.destination);
   const vs = c.createBufferSource(); vs.buffer = vb; vs.connect(vg);
   const el = document.querySelector(`.take[data-id="${id}"]`);
-  if (el) { el.classList.add('playing'); el.querySelector('.tplay').textContent = '■'; }
+  if (el) { el.classList.add('playing'); el.querySelector('.tplay').textContent = '❚❚'; }
+  const startVoice = (when, o) => { const v = o + at; if (v >= 0) vs.start(when, v); else vs.start(when - v, 0); };
   const beat = S.beats.find(b => b.id === t.beatId);
   if (hasBeatTrack(t)) {
     // a real two-track take: beat track + voice track play together, no YouTube needed
@@ -1389,41 +1410,66 @@ async function playTake(id) {
     if (!src) toast('The beat for this take is gone, so only your voice will play.');
     const bg = c.createGain(); bg.gain.value = t.beatVol; bg.connect(c.destination);
     const nodes = [vs], when = c.currentTime + 0.08;
-    if (src) { const bs = c.createBufferSource(); bs.buffer = src.buf; bs.connect(bg); bs.start(when, src.from); nodes.push(bs); }
-    if (off >= 0) vs.start(when, off); else vs.start(when - off, 0);
-    S.playingTake = {id, kind: 'mix', nodes, vg, bg, t0: when, len: Math.max(0.5, vb.duration - off)};
+    if (src) { const bs = c.createBufferSource(); bs.buffer = src.buf; bs.connect(bg); bs.start(when, src.from + at); nodes.push(bs); }
+    startVoice(when, off);
+    S.playingTake = {id, kind: 'mix', nodes, vg, bg, t0: when - at, len: takeLen(t)};
   } else {
-    S.playingTake = {id, kind: 'yt', nodes: [vs], vg, t0: 0, len: Math.max(0.5, vb.duration - off), waiting: true};
+    S.playingTake = {id, kind: 'yt', nodes: [vs], vg, t0: 0, len: takeLen(t), waiting: true};
     if (beat && S.beat !== beat) await setBeat(beat);
     try { await loadYtApi(); } catch { stopTake(); return ytError('net'); }
-    const go = () => { S.pendingTake = {t, vs, off}; S.yt.setVolume(Math.round(t.beatVol * 100)); S.ytCued = t.ytId; S.yt.loadVideoById({videoId: t.ytId, startSeconds: t.beatFrom}); };
+    const go = () => { S.pendingTake = {t, vs, off, at, startVoice}; S.yt.setVolume(Math.round(t.beatVol * 100)); S.ytCued = t.ytId; S.yt.loadVideoById({videoId: t.ytId, startSeconds: t.beatFrom + at}); };
     if (S.yt && S.ytReady) go();
     else { await showYt(t.ytId); const wait = setInterval(() => { if (S.ytReady) { clearInterval(wait); if (S.playingTake?.id === id) go(); } }, 200); }
   }
-  vs.onended = () => { if (S.playingTake?.id === id) stopTake(); };
+  vs.onended = () => { if (S.playingTake?.id === id && S.playingTake.nodes[0] === vs) stopTake(true); };
   loop();
 }
-function startVoiceForYt({t, vs, off}) {
+function startVoiceForYt({t, off, at, startVoice}) {
   if (!S.playingTake || S.playingTake.id !== t.id) return;
   const when = S.ctx.currentTime + 0.02;
-  if (off >= 0) vs.start(when, off); else vs.start(when - off, 0);
-  S.playingTake.t0 = when; S.playingTake.waiting = false;
+  startVoice(when, off);
+  S.playingTake.t0 = when - at; S.playingTake.waiting = false;
 }
 function takeProgress() {
-  const p = S.playingTake; if (!p || p.waiting) return;
-  const el = document.querySelector(`.take[data-id="${p.id}"] .tprog i`);
-  if (el) el.style.width = Math.min(100, Math.max(0, (S.ctx.currentTime - p.t0) / p.len * 100)) + '%';
+  const p = S.playingTake; if (!p || p.waiting || S.seeking === p.id) return;
+  setSeekUI(p.id, Math.min(p.len, Math.max(0, S.ctx.currentTime - p.t0)));
 }
+/* seek bar: drag the knob or click anywhere on the bar (like a video player); arrow keys jump 5 s */
+const posFromEvent = (bar, e) => { const r = bar.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); };
+$('takes').addEventListener('pointerdown', e => {
+  const bar = e.target.closest('.tprog'); if (!bar || e.button !== 0) return;
+  const id = bar.closest('.take').dataset.id, t = S.takes.find(x => x.id === id); if (!t) return;
+  e.preventDefault(); bar.setPointerCapture(e.pointerId); bar.classList.add('drag'); S.seeking = id;
+  const len = takeLen(t), wasPlaying = S.playingTake?.id === id;
+  const show = ev => setSeekUI(id, posFromEvent(bar, ev) * len);
+  show(e);
+  const move = ev => show(ev);
+  const up = ev => {
+    bar.removeEventListener('pointermove', move); bar.removeEventListener('pointerup', up); bar.removeEventListener('pointercancel', up);
+    bar.classList.remove('drag'); S.seeking = null;
+    const sec = posFromEvent(bar, ev) * len;
+    if (wasPlaying || ev.type === 'pointerup') playTake(id, sec); else { S.takePos[id] = sec; setSeekUI(id, sec); }
+  };
+  bar.addEventListener('pointermove', move); bar.addEventListener('pointerup', up); bar.addEventListener('pointercancel', up);
+});
+$('takes').addEventListener('keydown', e => {
+  const bar = e.target.closest?.('.tprog'); if (!bar || !['ArrowLeft', 'ArrowRight', 'Home'].includes(e.key)) return;
+  e.preventDefault();
+  const id = bar.closest('.take').dataset.id, t = S.takes.find(x => x.id === id); if (!t) return;
+  const p = S.playingTake?.id === id ? S.ctx.currentTime - S.playingTake.t0 : (S.takePos[id] || 0);
+  const sec = e.key === 'Home' ? 0 : p + (e.key === 'ArrowRight' ? 5 : -5);
+  if (S.playingTake?.id === id) playTake(id, sec); else { S.takePos[id] = Math.max(0, Math.min(takeLen(t), sec)); setSeekUI(id, S.takePos[id]); }
+});
 function takeHTML(t) {
   const d = new Date(t.createdAt);
   const when = d.toLocaleDateString(undefined, {day: 'numeric', month: 'short'}) + ' ' + d.toLocaleTimeString(undefined, {hour: '2-digit', minute: '2-digit'});
   const playing = S.playingTake?.id === t.id, fresh = S.freshTake === t.id;
   const otherBeat = S.song && t.beatId !== S.song.beatId ? ` · on ${esc(t.beatName)}` : '';
   return `<article class="take${playing ? ' playing' : ''}${fresh ? ' fresh' : ''}" data-id="${esc(t.id)}">
-  <button class="tplay" data-act="play" aria-label="Play or stop ${esc(t.title)}">${playing ? '■' : '▶'}</button>
+  <button class="tplay" data-act="play" aria-label="Play or pause ${esc(t.title)}">${playing ? '❚❚' : '▶'}</button>
   <div>${fresh ? '<div class="namehint">Name this take, then press Enter</div>' : ''}<input class="ttitle" data-act="title" value="${esc(t.title)}" aria-label="Take name" maxlength="80">
     <div class="tmeta">${fmt(t.dur)} · ${esc(when)}${otherBeat} · ${hasBeatTrack(t) ? 'beat + voice' : 'voice only, beat replays from YouTube'}${t.backedUp ? ' · in backup folder' : ''}</div>
-    <div class="tprog"><i></i></div></div>
+    <div class="tline"><span class="tcur">${fmt(S.takePos[t.id] || 0)}</span><div class="tprog" data-act="seek" role="slider" tabindex="0" aria-label="Position in ${esc(t.title)}" aria-valuemin="0" aria-valuemax="${Math.round(t.dur)}" aria-valuenow="${Math.round(S.takePos[t.id] || 0)}" style="--p:${t.dur ? Math.min(100, (S.takePos[t.id] || 0) / t.dur * 100) : 0}%"><i style="width:var(--p)"></i><b style="left:var(--p)"></b></div><span>${fmt(t.dur)}</span></div></div>
   <div class="tmix">
     <label>Beat <input type="range" data-act="bvol" min="0" max="${t.beatAudio ? 200 : 100}" value="${Math.round(t.beatVol * 100)}"><output>${Math.round(t.beatVol * 100)}%</output></label>
     <label>Voice <input type="range" data-act="vvol" min="0" max="250" value="${Math.round(t.voiceVol * 100)}"><output>${Math.round(t.voiceVol * 100)}%</output></label>
@@ -1456,13 +1502,13 @@ $('takes').addEventListener('click', async e => {
   else if (act === 'compreset') {
     const def = t.compDefault ?? t.compMs, sl = card.querySelector('[data-act=comp]');
     t.compMs = def; sl.value = def; sl.nextElementSibling.textContent = def + ' ms'; btn.disabled = true; saveTakeSoon(t);
-    if (S.playingTake?.id === t.id) { stopTake(); playTake(t.id); }
+    if (S.playingTake?.id === t.id) { stopTake(); playTake(t.id); } // resumes from the same spot
     toast(`Timing back to default (${def} ms).`);
   }
   else if (act === 'del') {
     if (!btn.classList.contains('sure')) { btn.classList.add('sure'); btn.textContent = 'Sure? Delete'; setTimeout(() => { if (btn.isConnected) { btn.classList.remove('sure'); btn.textContent = 'Delete'; } }, 4000); return; }
     if (S.playingTake?.id === t.id) stopTake();
-    await del('takes', t.id); S.takes = S.takes.filter(x => x.id !== t.id); S.vcache.delete(t.id); S.vcache.delete('b:' + t.id);
+    await del('takes', t.id); S.takes = S.takes.filter(x => x.id !== t.id); S.vcache.delete(t.id); delete S.takePos[t.id]; S.vcache.delete('b:' + t.id);
     renderTakes(); writeIndex(); emit('take-deleted', {id: t.id}); storeInfo();
     toast(t.backedUp ? 'Deleted from the app. The copy in your backup folder is still there.' : 'Take deleted.');
   }
@@ -1483,7 +1529,7 @@ $('takes').addEventListener('focusout', e => {
   const card = e.target.closest('.take');
   if (S.freshTake === card.dataset.id) { S.freshTake = null; card.classList.remove('fresh'); card.querySelector('.namehint')?.remove(); const t = S.takes.find(x => x.id === card.dataset.id); if (t && S.folder) (t.backedUp ? folderTarget.saveTake(t) : Promise.resolve()).then(() => saveMixToFolder(t)).then(writeIndex).catch(() => {}); }
 });
-$('takes').addEventListener('change', e => { if (e.target.dataset.act === 'comp') { const card = e.target.closest('.take'); if (S.playingTake?.id === card.dataset.id) { const id = card.dataset.id; stopTake(); playTake(id); } } });
+$('takes').addEventListener('change', e => { if (e.target.dataset.act === 'comp') { const card = e.target.closest('.take'); if (S.playingTake?.id === card.dataset.id) { const id = card.dataset.id; stopTake(); playTake(id); } } }); // stopTake keeps the spot, playTake resumes there
 
 /* ---------- export ---------- */
 async function renderMix(t) {
@@ -1735,7 +1781,7 @@ if (matchMedia('(display-mode: standalone)').matches) $('installBtn').hidden = t
 const publicSong = s => { const b = beatOf(s); return {id: s.id, schema: 3, name: s.name, albumId: s.albumId || null, album: albumOf(s)?.name || null, createdAt: s.createdAt, updatedAt: s.updatedAt, lyrics: s.lyrics || '', beat: b ? {id: b.id, kind: b.kind, title: beatLabel(b), channel: b.channel || '', channelUrl: b.channelUrl || null, coverSaved: !!b.thumbBlob, youtubeUrl: b.kind === 'yt' ? 'https://www.youtube.com/watch?v=' + b.ytId : null, thumbnail: b.kind === 'yt' ? ytThumb(b.ytId) : null} : null, takeIds: takesOf(s).map(t => t.id)}; };
 const publicTake = t => ({id: t.id, schema: 2, songId: t.songId, title: t.title, beatId: t.beatId, beatName: t.beatName, beatKind: t.beatKind, ytId: t.ytId, createdAt: t.createdAt, durationSec: Math.round(t.dur * 10) / 10, hasBeatTrack: hasBeatTrack(t), beatFromSec: t.beatFrom, timingMs: t.compMs, beatVol: t.beatVol, voiceVol: t.voiceVol, lyrics: t.lyrics, backedUp: !!t.backedUp});
 window.BeatBooth = Object.freeze({
-  version: '2.5',
+  version: '2.6',
   on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
   listAlbums: () => S.albums.map(a => ({id: a.id, name: a.name, createdAt: a.createdAt, songIds: S.songs.filter(s => s.albumId === a.id).map(s => s.id)})),
   listSongs: () => S.songs.map(publicSong),

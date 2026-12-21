@@ -5,7 +5,7 @@
    - Icons / manifest: saved copy first.
    - Google Fonts: saved after first use.
    - YouTube, thumbnails, noembed: never touched (they always need internet). */
-const VERSION = 'bb-2.5';
+const VERSION = 'bb-2.6';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/favicon-32.png', './icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
