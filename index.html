@@ -243,6 +243,7 @@ header h1 b{color:var(--acc)}
             <button id="micTest">Test mic</button>
             <label><input type="checkbox" id="hear"> Hear myself in headphones</label>
             <label><input type="checkbox" id="clean"> Clean up mic noise</label>
+            <label title="Chrome asks once to share this tab's sound. That's how the YouTube beat gets recorded into your take."><input type="checkbox" id="capBeat" checked> Record YouTube beat into takes</label>
           </div>
         </div>
         <div class="recwrap">
@@ -650,7 +651,7 @@ a.length>D&&(D=a.length,p=0|1.25*D+7200,r=new Int8Array(p));a=u.lame_encode_buff
 </script>
 <script>
 {
-/* ===== Beat Booth v2.2 — songs library + albums + mic picker =====
+/* ===== Beat Booth v2.3 — songs + albums + mic picker + YouTube beat recorded into takes =====
    Built by Claude (regular Claude chat, LONDON GEE MUSIC project), 2026-12-21.
    Rooms in the storage (IndexedDB "beat-booth" v3): albums, songs, beats, takes, meta.
    An ALBUM holds songs. A SONG has one beat (YouTube or MP3) + lyrics + an optional album. TAKES live inside a song.
@@ -1095,7 +1096,7 @@ function ytError(code) {
 }
 function onYtState(e) {
   if (e.data === 1) {
-    if (S.waitYt) { S.waitYt = false; S.recFrom = S.yt.getCurrentTime(); S.lead = (performance.now() - S.recT0) / 1000; markRecording(true); }
+    if (S.waitYt) { S.waitYt = false; S.recFrom = S.yt.getCurrentTime(); S.lead = (performance.now() - S.recT0) / 1000; if (S.tabT0) S.beatTrim = (performance.now() - S.tabT0) / 1000; markRecording(true); }
     if (S.pendingTake) { const p = S.pendingTake; S.pendingTake = null; startVoiceForYt(p); }
     metaFromYt();
   }
@@ -1207,35 +1208,79 @@ function meterLoop() {
 }
 
 /* ---------- recording ---------- */
+async function ensureTabAudio() {
+  // YouTube's sound can't be read directly, so we ask Chrome to share THIS tab's sound and record it as the beat track.
+  if (S.tabStream && S.tabStream.getAudioTracks().some(t => t.readyState === 'live')) return true;
+  if (!navigator.mediaDevices?.getDisplayMedia) return false;
+  toast('Chrome will ask to share this tab. Click Share (keep "Also share tab audio" on). That is how the beat gets into your recording.', 9000);
+  try {
+    const st = await navigator.mediaDevices.getDisplayMedia({
+      video: {frameRate: 1, width: {max: 320}, height: {max: 240}},
+      audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false},
+      preferCurrentTab: true, selfBrowserSurface: 'include', surfaceSwitching: 'exclude', systemAudio: 'exclude', monitorTypeSurfaces: 'exclude'
+    });
+    if (!st.getAudioTracks().length) { st.getTracks().forEach(t => t.stop()); toast('Chrome shared the tab without its sound. Hit record again and keep "Also share tab audio" switched on.', 8000); return false; }
+    S.tabStream = st;
+    st.getAudioTracks()[0].addEventListener('ended', () => { S.tabStream = null; });
+    return true;
+  } catch (e) {
+    toast('No problem. This take records your voice only, and the beat replays from YouTube. Hit record again and click Share to get the beat in.', 8000);
+    return false;
+  }
+}
 async function startRec() {
   if (S.recording || S.waitYt || !S.song) return;
   if (!S.beat) return toast('Pick a beat for this song first.');
   stopTake();
   if (S.beat.kind === 'file' && !S.buf) return toast('The beat is still loading. Give it a second.');
   if (S.beat.kind === 'yt' && !S.ytReady) return toast('YouTube is still loading. Give it a second.');
+  S.tabOk = false;
+  if (S.beat.kind === 'yt' && $('capBeat').checked) S.tabOk = await ensureTabAudio();
   if (!await ensureMic()) return;
   const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
-  S.chunks = [];
+  S.chunks = []; S.bchunks = []; S.rec2 = null; S.tabT0 = 0; S.beatTrim = 0; S.recCancelled = false;
   S.rec = new MediaRecorder(S.recDest.stream, mime ? {mimeType: mime, audioBitsPerSecond: 192000} : {});
   S.rec.ondataavailable = e => { if (e.data.size) S.chunks.push(e.data); };
-  S.rec.onstop = finishTake;
+  const done = [new Promise(r => { S.rec.onstop = r; })];
+  if (S.beat.kind === 'yt' && S.tabOk) {
+    // Track 2: the beat, exactly as it plays in this tab
+    S.rec2 = new MediaRecorder(new MediaStream(S.tabStream.getAudioTracks()), mime ? {mimeType: mime, audioBitsPerSecond: 256000} : {});
+    S.rec2.ondataavailable = e => { if (e.data.size) S.bchunks.push(e.data); };
+    S.rec2.onstart = () => { S.tabT0 = performance.now(); };
+    done.push(new Promise(r => { S.rec2.onstop = r; }));
+    if (S.monitor && S.monitor.gain.value > 0) { S.monitorWas = S.monitor.gain.value; S.monitor.gain.value = 0; toast('"Hear myself" is paused for this take, or your voice would get recorded into the beat track too.', 5000); }
+  }
+  Promise.all(done).then(finishTake);
   S.recMode = S.beat.kind; S.recSong = S.song; S.recBeat = S.beat; S.lyricsAtRec = $('lyrics').value;
   S.rec.onstart = () => {
     S.recT0 = performance.now();
     if (S.recMode === 'file') { stopBeat(); S.recFrom = S.beatPos >= S.buf.duration - 1 ? 0 : S.beatPos; playBeat(S.recFrom); S.lead = (performance.now() - S.recT0) / 1000; markRecording(true); }
     else { S.waitYt = true; $('recBtn').classList.add('on'); loop(); S.yt.setVolume(+$('beatVol').value); S.yt.playVideo(); }
   };
+  if (S.rec2) S.rec2.start(1000);
   S.rec.start(1000);
 }
 function markRecording(on) { S.recording = on; $('micSel').disabled = on; $('recBtn').classList.toggle('on', on); $('recBtn').setAttribute('aria-label', on ? 'Stop recording' : 'Record'); if (on) loop(); }
+function restoreMonitor() { if (S.monitorWas && S.monitor) { S.monitor.gain.value = $('hear').checked ? 1 : 0; S.monitorWas = 0; } }
 function stopRec() {
   if (!S.rec || S.rec.state === 'inactive') return;
-  S.rec.stop();
+  S.rec.stop(); if (S.rec2 && S.rec2.state !== 'inactive') S.rec2.stop();
   if (S.recMode === 'file') stopBeat(); else try { S.yt.pauseVideo(); } catch {}
-  markRecording(false); S.waitYt = false;
+  markRecording(false); S.waitYt = false; restoreMonitor();
 }
-function cancelRec() { if (S.rec && S.rec.state !== 'inactive') { S.rec.onstop = null; S.rec.stop(); } markRecording(false); S.waitYt = false; $('recBtn').classList.remove('on'); }
+function cancelRec() {
+  S.recCancelled = true;
+  if (S.rec && S.rec.state !== 'inactive') S.rec.stop(); if (S.rec2 && S.rec2.state !== 'inactive') S.rec2.stop();
+  markRecording(false); S.waitYt = false; restoreMonitor(); $('recBtn').classList.remove('on');
+}
+const hasBeatTrack = t => t.beatKind === 'file' || !!t.beatAudio;
+async function beatSource(t) {
+  if (t.beatAudio) { const k = 'b:' + t.id; if (!S.vcache.has(k)) S.vcache.set(k, await decodeBlob(t.beatAudio)); return {buf: S.vcache.get(k), from: t.beatTrim || 0}; }
+  const beat = S.beats.find(b => b.id === t.beatId); if (!beat || !beat.blob) return null;
+  return {buf: await beatBuffer(beat), from: t.beatFrom};
+}
 async function finishTake() {
+  if (S.recCancelled) { S.recCancelled = false; return; }
   const blob = new Blob(S.chunks, {type: S.rec.mimeType || 'audio/webm'});
   const song = S.recSong, b = S.recBeat;
   const n = S.takes.filter(t => t.songId === song.id).length + 1;
@@ -1245,6 +1290,10 @@ async function finishTake() {
     beatFrom: S.recFrom, leadSec: S.lead, compMs: estimateLatencyMs(),
     beatVol: +$('beatVol').value / 100, voiceVol: 1, lyrics: S.lyricsAtRec || '', dur: 0, backedUp: false
   };
+  if (S.bchunks && S.bchunks.length) {
+    // the beat was recorded too: a real two-track take (beat track + voice track)
+    t.beatAudio = new Blob(S.bchunks, {type: S.rec2?.mimeType || 'audio/webm'}); t.beatTrim = S.beatTrim || 0; t.beatVol = 1; t.v = 3;
+  }
   try { const vb = await voiceBuffer(t); t.dur = Math.max(0, vb.duration - t.leadSec); } catch {}
   if (t.dur < 0.8 && blob.size < 4000) { toast('That take was too short, so it was not kept.'); return; }
   try { await put('takes', t); } catch (e) { toast("Couldn't save the take in the app. Use Save voice on it right away."); console.error(e); }
@@ -1284,13 +1333,15 @@ async function playTake(id) {
   const el = document.querySelector(`.take[data-id="${id}"]`);
   if (el) { el.classList.add('playing'); el.querySelector('.tplay').textContent = '■'; }
   const beat = S.beats.find(b => b.id === t.beatId);
-  if (t.beatKind === 'file') {
-    if (!beat) toast('The beat for this take is gone, so only your voice will play.');
+  if (hasBeatTrack(t)) {
+    // a real two-track take: beat track + voice track play together, no YouTube needed
+    let src = null; try { src = await beatSource(t); } catch {}
+    if (!src) toast('The beat for this take is gone, so only your voice will play.');
     const bg = c.createGain(); bg.gain.value = t.beatVol; bg.connect(c.destination);
     const nodes = [vs], when = c.currentTime + 0.08;
-    if (beat) { const bb = await beatBuffer(beat); const bs = c.createBufferSource(); bs.buffer = bb; bs.connect(bg); bs.start(when, t.beatFrom); nodes.push(bs); }
+    if (src) { const bs = c.createBufferSource(); bs.buffer = src.buf; bs.connect(bg); bs.start(when, src.from); nodes.push(bs); }
     if (off >= 0) vs.start(when, off); else vs.start(when - off, 0);
-    S.playingTake = {id, kind: 'file', nodes, vg, bg, t0: when, len: Math.max(0.5, vb.duration - off)};
+    S.playingTake = {id, kind: 'mix', nodes, vg, bg, t0: when, len: Math.max(0.5, vb.duration - off)};
   } else {
     S.playingTake = {id, kind: 'yt', nodes: [vs], vg, t0: 0, len: Math.max(0.5, vb.duration - off), waiting: true};
     if (beat && S.beat !== beat) await setBeat(beat);
@@ -1321,16 +1372,16 @@ function takeHTML(t) {
   return `<article class="take${playing ? ' playing' : ''}${fresh ? ' fresh' : ''}" data-id="${esc(t.id)}">
   <button class="tplay" data-act="play" aria-label="Play or stop ${esc(t.title)}">${playing ? '■' : '▶'}</button>
   <div>${fresh ? '<div class="namehint">Name this take, then press Enter</div>' : ''}<input class="ttitle" data-act="title" value="${esc(t.title)}" aria-label="Take name" maxlength="80">
-    <div class="tmeta">${fmt(t.dur)} · ${esc(when)}${otherBeat}${t.backedUp ? ' · in backup folder' : ''}</div>
+    <div class="tmeta">${fmt(t.dur)} · ${esc(when)}${otherBeat} · ${hasBeatTrack(t) ? 'beat + voice' : 'voice only, beat replays from YouTube'}${t.backedUp ? ' · in backup folder' : ''}</div>
     <div class="tprog"><i></i></div></div>
   <div class="tmix">
-    <label>Beat <input type="range" data-act="bvol" min="0" max="100" value="${Math.round(t.beatVol * 100)}"><output>${Math.round(t.beatVol * 100)}%</output></label>
+    <label>Beat <input type="range" data-act="bvol" min="0" max="${t.beatAudio ? 200 : 100}" value="${Math.round(t.beatVol * 100)}"><output>${Math.round(t.beatVol * 100)}%</output></label>
     <label>Voice <input type="range" data-act="vvol" min="0" max="250" value="${Math.round(t.voiceVol * 100)}"><output>${Math.round(t.voiceVol * 100)}%</output></label>
     <label>Timing <input type="range" data-act="comp" min="-300" max="400" step="5" value="${t.compMs}"><output>${t.compMs} ms</output></label>
   </div>
   <div class="tacts">
-    <button data-act="export">${t.beatKind === 'file' ? 'Save mix as MP3' : 'Save voice'}</button>
-    ${t.beatKind === 'file' ? '<button data-act="voice">Voice only</button>' : ''}
+    <button data-act="export">${hasBeatTrack(t) ? 'Save song as MP3' : 'Save voice'}</button>
+    ${hasBeatTrack(t) ? '<button data-act="voice">Voice only</button>' : ''}
     <button data-act="lyr">Lyrics</button>
     <button data-act="del" class="ghost">Delete</button>
   </div>
@@ -1350,12 +1401,12 @@ $('takes').addEventListener('click', async e => {
   const act = btn.dataset.act;
   if (act === 'play') playTake(t.id);
   else if (act === 'lyr') { const p = card.querySelector('.tlyr'); p.hidden = !p.hidden; }
-  else if (act === 'export') exportTake(t, t.beatKind === 'file' ? 'mix' : 'voice');
+  else if (act === 'export') exportTake(t, hasBeatTrack(t) ? 'mix' : 'voice');
   else if (act === 'voice') exportTake(t, 'voice');
   else if (act === 'del') {
     if (!btn.classList.contains('sure')) { btn.classList.add('sure'); btn.textContent = 'Sure? Delete'; setTimeout(() => { if (btn.isConnected) { btn.classList.remove('sure'); btn.textContent = 'Delete'; } }, 4000); return; }
     if (S.playingTake?.id === t.id) stopTake();
-    await del('takes', t.id); S.takes = S.takes.filter(x => x.id !== t.id); S.vcache.delete(t.id);
+    await del('takes', t.id); S.takes = S.takes.filter(x => x.id !== t.id); S.vcache.delete(t.id); S.vcache.delete('b:' + t.id);
     renderTakes(); writeIndex(); emit('take-deleted', {id: t.id}); storeInfo();
     toast(t.backedUp ? 'Deleted from the app. The copy in your backup folder is still there.' : 'Take deleted.');
   }
@@ -1374,20 +1425,20 @@ $('takes').addEventListener('keydown', e => { if (e.target.dataset.act === 'titl
 $('takes').addEventListener('focusout', e => {
   if (e.target.dataset.act !== 'title') return;
   const card = e.target.closest('.take');
-  if (S.freshTake === card.dataset.id) { S.freshTake = null; card.classList.remove('fresh'); card.querySelector('.namehint')?.remove(); const t = S.takes.find(x => x.id === card.dataset.id); if (t && t.backedUp && S.folder) folderTarget.saveTake(t).then(writeIndex).catch(() => {}); }
+  if (S.freshTake === card.dataset.id) { S.freshTake = null; card.classList.remove('fresh'); card.querySelector('.namehint')?.remove(); const t = S.takes.find(x => x.id === card.dataset.id); if (t && S.folder) (t.backedUp ? folderTarget.saveTake(t) : Promise.resolve()).then(() => saveMixToFolder(t)).then(writeIndex).catch(() => {}); }
 });
 $('takes').addEventListener('change', e => { if (e.target.dataset.act === 'comp') { const card = e.target.closest('.take'); if (S.playingTake?.id === card.dataset.id) { const id = card.dataset.id; stopTake(); playTake(id); } } });
 
 /* ---------- export ---------- */
 async function renderMix(t) {
-  const beat = S.beats.find(b => b.id === t.beatId);
-  const vb = await voiceBuffer(t), bb = beat ? await beatBuffer(beat) : null;
+  const vb = await voiceBuffer(t); let src = null; try { src = await beatSource(t); } catch {}
+  const bb = src?.buf, from = src?.from || 0;
   const off = t.leadSec + t.compMs / 1000, sr = 44100;
-  let len = vb.duration - off; if (bb) len = Math.min(len, bb.duration - t.beatFrom); len = Math.max(0.5, len) + 0.3;
+  let len = vb.duration - off; if (bb) len = Math.min(len, bb.duration - from); len = Math.max(0.5, len) + 0.3;
   const oc = new OfflineAudioContext(2, Math.ceil(len * sr), sr);
   const vg = oc.createGain(); vg.gain.value = t.voiceVol; vg.connect(oc.destination);
   const vs = oc.createBufferSource(); vs.buffer = vb; vs.connect(vg); if (off >= 0) vs.start(0, off); else vs.start(-off, 0);
-  if (bb) { const bg = oc.createGain(); bg.gain.value = t.beatVol; bg.connect(oc.destination); const bs = oc.createBufferSource(); bs.buffer = bb; bs.connect(bg); bs.start(0, t.beatFrom); }
+  if (bb) { const bg = oc.createGain(); bg.gain.value = t.beatVol; bg.connect(oc.destination); const bs = oc.createBufferSource(); bs.buffer = bb; bs.connect(bg); bs.start(0, from); }
   const out = await oc.startRendering();
   let peak = 0; for (let ch = 0; ch < 2; ch++) { const d = out.getChannelData(ch); for (let i = 0; i < d.length; i += 4) { const v = Math.abs(d[i]); if (v > peak) peak = v; } }
   if (peak > 0.98) { const k = 0.98 / peak; for (let ch = 0; ch < 2; ch++) { const d = out.getChannelData(ch); for (let i = 0; i < d.length; i++) d[i] *= k; } }
@@ -1457,7 +1508,7 @@ const folderTarget = {
     const song = S.songs.find(s => s.id === t.songId); if (!song) return;
     const dir = await songDir(song);
     const base = `${stamp(t.createdAt)} ${safe(t.title)}`, ext = /mp4/.test(t.mime) ? 'm4a' : 'webm';
-    if (t.savedAs && t.savedAs !== base) { try { await dir.removeEntry(`${t.savedAs} voice.${ext}`); await dir.removeEntry(`${t.savedAs} lyrics.txt`); } catch {} }
+    if (t.savedAs && t.savedAs !== base) { for (const f of [`${t.savedAs} voice.${ext}`, `${t.savedAs} lyrics.txt`, `${t.savedAs} song.mp3`]) { try { await dir.removeEntry(f); } catch {} } t.mixSaved = null; }
     await writeFile(dir, `${base} voice.${ext}`, t.voice);
     await writeFile(dir, `${base} lyrics.txt`, `${t.title}\nSong: ${song.name}\nBeat: ${t.beatName}${t.ytId ? '\nYouTube: https://www.youtube.com/watch?v=' + t.ytId : ''}\nRecorded: ${new Date(t.createdAt).toLocaleString()}\n\n${t.lyrics || ''}`);
     t.savedAs = base;
@@ -1468,6 +1519,16 @@ const folderTarget = {
   }
 };
 backupTargets.push(folderTarget);
+async function saveMixToFolder(t) {
+  // writes "<date> <take name> song.mp3" (beat + voice in one file) next to the take's other files
+  if (!S.folder || !hasBeatTrack(t) || !t.savedAs || t.mixSaved === t.savedAs) return;
+  const song = S.songs.find(s => s.id === t.songId); if (!song) return;
+  try {
+    const ab = await renderMix(t); let blob; try { blob = toMp3(ab); } catch { blob = toWav(ab); }
+    await writeFile(await songDir(song), `${t.savedAs} song.${blob.type === 'audio/wav' ? 'wav' : 'mp3'}`, blob);
+    t.mixSaved = t.savedAs; await put('takes', t);
+  } catch (e) { console.error(e); }
+}
 async function runBackups(t) {
   let any = false;
   for (const target of backupTargets) {
@@ -1487,6 +1548,7 @@ async function backupAll() {
   if (!S.folder) return;
   const todo = S.takes.filter(t => !t.backedUp);
   for (const t of todo) { try { await folderTarget.saveTake(t); t.backedUp = true; await put('takes', t); } catch (e) { console.error(e); } }
+  for (const t of S.takes) if (t.backedUp && hasBeatTrack(t) && t.mixSaved !== t.savedAs) await saveMixToFolder(t);
   for (const s of S.songs) if (!s.coverSaved) { await backupCover(s); s.coverSaved = true; put('songs', s); }
   await writeIndex(); if (S.song) renderTakes();
   if (todo.length) toast(`Backed up ${todo.length} take${todo.length > 1 ? 's' : ''} to your folder.`);
@@ -1507,7 +1569,7 @@ $('folderBtn').onclick = async () => {
     const h = await window.showDirectoryPicker({id: 'beatbooth', mode: 'readwrite'});
     S.folder = h; S.folderWaiting = null; await put('meta', h, 'folder'); folderStatus();
     toast(`Backing up to “${h.name}”. Copying everything over…`);
-    for (const b of S.beats) b.backedUp = false; for (const t of S.takes) { t.backedUp = false; t.savedAs = null; } for (const s of S.songs) s.coverSaved = false;
+    for (const b of S.beats) b.backedUp = false; for (const t of S.takes) { t.backedUp = false; t.savedAs = null; t.mixSaved = null; } for (const s of S.songs) s.coverSaved = false;
     await backupAll();
   } catch (e) { if (e.name !== 'AbortError') { console.error(e); toast("Couldn't use that folder. Try another one, like a new folder in Music or Documents."); } }
 };
@@ -1539,6 +1601,7 @@ $('beatVol').oninput = e => { const v = +e.target.value; $('beatVolOut').textCon
 $('micVol').oninput = e => { const v = +e.target.value; $('micVolOut').textContent = v + '%'; if (S.micGain) S.micGain.gain.value = v / 100; ls.set('micVol', v); };
 $('hear').onchange = e => { if (S.monitor) S.monitor.gain.value = e.target.checked ? 1 : 0; ls.set('hear', e.target.checked); if (e.target.checked) toast('Only with headphones on, or you will get feedback.'); };
 $('clean').onchange = e => { ls.set('clean', e.target.checked); if (S.micStream) switchMic(); };
+$('capBeat').onchange = e => ls.set('capBeat', e.target.checked);
 $('micSel').onchange = e => { ls.set('micId', e.target.value); switchMic(); };
 $('micRefresh').onclick = async () => { await listMics(); toast('Looked for mics again. Plug in your headset first if it is missing.'); };
 navigator.mediaDevices?.addEventListener?.('devicechange', () => listMics());
@@ -1571,7 +1634,7 @@ async function migrateV1() {
 }
 async function boot() {
   for (const k of ['beatVol', 'micVol']) { const v = ls.get(k, null); if (v !== null) { $(k).value = v; $(k + 'Out').textContent = v + '%'; } }
-  $('hear').checked = ls.get('hear', false); $('clean').checked = ls.get('clean', false); applyLy();
+  $('hear').checked = ls.get('hear', false); $('clean').checked = ls.get('clean', false); $('capBeat').checked = ls.get('capBeat', true); applyLy();
   try {
     S.beats = (await all('beats')).sort((a, b) => b.createdAt - a.createdAt);
     S.takes = (await all('takes')).sort((a, b) => b.createdAt - a.createdAt);
@@ -1593,9 +1656,9 @@ boot();
    - BeatBooth.getTakeAudio(id) -> the voice recording as a Blob
    - BeatBooth.addBackupTarget({id, name, ready(), saveTake(take)}) -> every new take is also sent there */
 const publicSong = s => { const b = beatOf(s); return {id: s.id, schema: 3, name: s.name, albumId: s.albumId || null, album: albumOf(s)?.name || null, createdAt: s.createdAt, updatedAt: s.updatedAt, lyrics: s.lyrics || '', beat: b ? {id: b.id, kind: b.kind, title: beatLabel(b), channel: b.channel || '', youtubeUrl: b.kind === 'yt' ? 'https://www.youtube.com/watch?v=' + b.ytId : null, thumbnail: b.kind === 'yt' ? ytThumb(b.ytId) : null} : null, takeIds: takesOf(s).map(t => t.id)}; };
-const publicTake = t => ({id: t.id, schema: 2, songId: t.songId, title: t.title, beatId: t.beatId, beatName: t.beatName, beatKind: t.beatKind, ytId: t.ytId, createdAt: t.createdAt, durationSec: Math.round(t.dur * 10) / 10, beatFromSec: t.beatFrom, timingMs: t.compMs, beatVol: t.beatVol, voiceVol: t.voiceVol, lyrics: t.lyrics, backedUp: !!t.backedUp});
+const publicTake = t => ({id: t.id, schema: 2, songId: t.songId, title: t.title, beatId: t.beatId, beatName: t.beatName, beatKind: t.beatKind, ytId: t.ytId, createdAt: t.createdAt, durationSec: Math.round(t.dur * 10) / 10, hasBeatTrack: hasBeatTrack(t), beatFromSec: t.beatFrom, timingMs: t.compMs, beatVol: t.beatVol, voiceVol: t.voiceVol, lyrics: t.lyrics, backedUp: !!t.backedUp});
 window.BeatBooth = Object.freeze({
-  version: '2.2',
+  version: '2.3',
   on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
   listAlbums: () => S.albums.map(a => ({id: a.id, name: a.name, createdAt: a.createdAt, songIds: S.songs.filter(s => s.albumId === a.id).map(s => s.id)})),
   listSongs: () => S.songs.map(publicSong),
